@@ -9,12 +9,14 @@ import json
 import logging
 import time
 from dataclasses import replace
+from datetime import date, datetime
 
 from telegram import Bot
 from telegram.error import Forbidden, RetryAfter, TelegramError
 
 import config
 import db
+import outage_schedule
 from keyboard import build_keyboard
 from light_checker import (
     LightChecker,
@@ -24,6 +26,7 @@ from light_checker import (
     format_duration,
     format_moment,
 )
+from light_checker import _tz as light_tz
 from reserve import BOILER_ON, STARTED, ReserveTracker, format_reserve_event
 
 logger = logging.getLogger(__name__)
@@ -49,7 +52,7 @@ async def _send(bot: Bot, user_id: int, text: str, reply_markup=None) -> bool:
         except Forbidden:
             logger.info("Користувач %s заблокував бота — відписую", user_id)
             try:
-                await asyncio.to_thread(db.update_subscription, user_id, False)
+                await asyncio.to_thread(db.unsubscribe_all, user_id)
             except Exception:
                 logger.exception("Не вдалося відписати %s", user_id)
             return False
@@ -373,6 +376,221 @@ async def run_check(bot: Bot, checker: LightChecker, tracker: StateTracker,
 
     pending = tracker.pending or (internet_watch is not None and internet_watch.pending)
     return CONFIRM_INTERVAL if pending else POLL_INTERVAL
+
+
+# ---------- Графік відключень ----------
+
+SCHEDULE_TICK = 60                    # с між перевірками нагадувань
+SCHEDULE_FETCH_INTERVAL = 300         # с між запитами графіка (raw GitHub і так кешує ~5 хв)
+SCHEDULE_ALERT_AFTER = 3600           # с проблем із графіком, після яких повідомити власника
+SCHEDULE_SOURCE_MAX_AGE = 24 * 3600   # с: якщо джерело довше не читало сайт ДТЕК — воно зупинилося
+SCHEDULE_STATE_KEY = "schedule_state"         # {дата: підпис дня} — про що вже повідомили
+SCHEDULE_REMINDED_KEY = "schedule_reminded"   # {початок відключення: unix} — про що нагадали
+SCHEDULE_REMINDED_KEEP = 2 * 86400
+
+
+async def notify_schedule(bot: Bot, kind: str, text: str) -> int:
+    """Розсилає повідомлення про графік підписникам виду kind (db.SCHEDULE_*).
+
+    У тестовому режимі — лише власнику.
+    """
+    if await asyncio.to_thread(is_test_mode):
+        if not config.ADMIN_CHAT_ID:
+            logger.warning("Тестовий режим, але ADMIN_CHAT_ID не задано — повідомлення про графік "
+                           "нікому не надіслано")
+            return 0
+        logger.info("Тестовий режим: повідомлення про графік лише власнику: %s", text.splitlines()[0])
+        return int(await _send(bot, config.ADMIN_CHAT_ID, TEST_MODE_PREFIX + text))
+
+    user_ids = await asyncio.to_thread(db.get_schedule_subscribers, kind)
+    logger.info("Графік: розсилка %d підписникам (%s): %s", len(user_ids), kind, text.splitlines()[0])
+    sent = 0
+    for user_id in user_ids:
+        if await _send(bot, user_id, text):
+            sent += 1
+        await asyncio.sleep(SEND_DELAY)
+    logger.info("Графік: розсилку завершено: %d/%d", sent, len(user_ids))
+    return sent
+
+
+def _load_json(raw: str | None) -> dict | None:
+    if not raw:
+        return None
+    try:
+        value = json.loads(raw)
+    except ValueError:
+        logger.warning("Пошкоджений стан графіка в БД — починаю з нуля")
+        return None
+    return value if isinstance(value, dict) else None
+
+
+class ScheduleWatch:
+    """Графік відключень черги: отримує його, повідомляє про новий і змінений графік,
+    нагадує перед відключеннями. Останній вдалий графік — у schedule (для «📅 Графік»).
+
+    Повідомлення про зміни та нагадування не повторюються після перезапуску бота:
+    що вже надіслано, зберігається в bot_settings.
+    """
+
+    def __init__(self, url: str, group: str, remind_minutes: int = 30,
+                 fetch=outage_schedule.fetch_schedule):
+        self.url = url
+        self.group = group
+        self.remind_minutes = remind_minutes
+        self._fetch = fetch
+        self.schedule: outage_schedule.Schedule | None = None
+        self.fetched_at = 0.0  # час останньої спроби
+        self._lock = asyncio.Lock()
+        self._checked = None   # графік, для якого вже перевірено зміни
+        self._loaded = False
+        self._state: dict | None = None
+        self._reminded: dict[str, int] = {}
+        self._problem: str | None = None
+        self._problem_since: float | None = None
+        self._alerted = False
+        self._logged_version = None
+
+    async def get(self, max_age: float = SCHEDULE_FETCH_INTERVAL) -> "outage_schedule.Schedule | None":
+        """Графік не старший за max_age (або останній вдалий, якщо оновити не вдалося)."""
+        if self.schedule is None or time.time() - self.fetched_at >= max_age:
+            await self.refresh()
+        return self.schedule
+
+    async def refresh(self, now: float | None = None) -> bool:
+        async with self._lock:
+            now = time.time() if now is None else now
+            self.fetched_at = now
+            try:
+                data = await asyncio.to_thread(self._fetch, self.url)
+                parsed = outage_schedule.parse_schedule(data, self.group)
+            except outage_schedule.ScheduleError as e:
+                self._set_problem(f"не вдалося отримати графік: {e}", now)
+                return False
+            except Exception as e:
+                logger.exception("Несподівана помилка під час отримання графіка відключень")
+                self._set_problem(f"не вдалося отримати графік: {type(e).__name__}", now)
+                return False
+
+            self.schedule = parsed
+            age = now - parsed.source_updated if parsed.source_updated else 0
+            if not parsed.source_ok:
+                self._set_problem("джерело не змогло прочитати сайт ДТЕК", now)
+            elif age > SCHEDULE_SOURCE_MAX_AGE:
+                self._set_problem("джерело давно не читало сайт ДТЕК", parsed.source_updated)
+            else:
+                self._set_problem(None, now)
+
+            version = (parsed.updated, tuple(sorted(
+                outage_schedule.day_signatures(parsed, date.min).items())))
+            if version != self._logged_version:
+                self._logged_version = version
+                logger.info("Графік відключень (черга %s): дані ДТЕК від %s, дні: %s", self.group,
+                            parsed.updated or "?",
+                            ", ".join(day.isoformat() for day in sorted(parsed.days)) or "немає")
+            return True
+
+    def _set_problem(self, problem: str | None, since: float) -> None:
+        if problem is None:
+            if self._problem is not None:
+                logger.info("Графік відключень: дані знову надходять")
+            self._problem = self._problem_since = None
+            return
+        if problem != self._problem:
+            logger.warning("Графік відключень: %s", problem)
+        if self._problem_since is None:
+            self._problem_since = since
+        self._problem = problem
+
+    async def tick(self, bot: Bot, now: float | None = None) -> None:
+        now = time.time() if now is None else now
+        if now - self.fetched_at >= SCHEDULE_FETCH_INTERVAL:
+            await self.refresh(now)
+        await self._check_health(bot, now)
+        if self.schedule is None:
+            return
+        await self._load()
+        if self.schedule is not self._checked:
+            self._checked = self.schedule
+            await self._check_changes(bot, now)
+        await self._check_reminders(bot, now)
+
+    async def _check_health(self, bot: Bot, now: float) -> None:
+        """Власнику — один раз, коли графік довго не оновлюється, і один раз, коли знову оновлюється."""
+        if self._problem is not None:
+            if not self._alerted and now - self._problem_since >= SCHEDULE_ALERT_AFTER:
+                self._alerted = True
+                if config.ADMIN_CHAT_ID:
+                    since = format_moment(int(self._problem_since), int(now))
+                    await _send(bot, config.ADMIN_CHAT_ID,
+                                f"🟠 Графік відключень не оновлюється з {since}.\n"
+                                "Користувачі бачать останній отриманий графік. Подробиці — у логах бота.")
+        elif self._alerted:
+            self._alerted = False
+            if config.ADMIN_CHAT_ID:
+                await _send(bot, config.ADMIN_CHAT_ID, "🟢 Графік відключень знову оновлюється.")
+
+    async def _load(self) -> None:
+        if self._loaded:
+            return
+        self._loaded = True
+        try:
+            state = await asyncio.to_thread(db.get_setting, SCHEDULE_STATE_KEY)
+            reminded = await asyncio.to_thread(db.get_setting, SCHEDULE_REMINDED_KEY)
+        except Exception:
+            logger.exception("Не вдалося прочитати стан графіка з БД — починаю з нуля")
+            return
+        self._state = _load_json(state)
+        self._reminded = {key: int(value) for key, value in (_load_json(reminded) or {}).items()
+                          if isinstance(value, (int, float))}
+
+    async def _save(self, key: str, value: dict) -> None:
+        try:
+            await asyncio.to_thread(db.set_setting, key, json.dumps(value, sort_keys=True))
+        except Exception:
+            logger.exception("Не вдалося зберегти стан графіка (%s)", key)
+
+    async def _check_changes(self, bot: Bot, now: float) -> None:
+        today = datetime.fromtimestamp(now, light_tz()).date()
+        if self._state is None:
+            # Перший запуск: запам'ятати графік, нічого не розсилати
+            _, self._state = outage_schedule.diff_days({}, self.schedule, today)
+            await self._save(SCHEDULE_STATE_KEY, self._state)
+            return
+        changes, state = outage_schedule.diff_days(self._state, self.schedule, today)
+        if state != self._state:
+            self._state = state
+            await self._save(SCHEDULE_STATE_KEY, state)  # до розсилки: після збою — без повторів
+        if changes:
+            logger.info("Графік відключень змінився: %s",
+                        ", ".join(f"{day.isoformat()} ({kind})" for day, kind in changes))
+            await notify_schedule(bot, db.SCHEDULE_UPDATES,
+                                  outage_schedule.format_update(changes, self.schedule, now))
+
+    async def _check_reminders(self, bot: Bot, now: float) -> None:
+        items = outage_schedule.outages(self.schedule)
+        due = outage_schedule.due_reminders(items, now, self.remind_minutes, self._reminded)
+        reminded = {key: start for key, start in self._reminded.items()
+                    if start >= now - SCHEDULE_REMINDED_KEEP}
+        for item in due:
+            reminded[item.key] = int(item.start.timestamp())
+        if reminded != self._reminded:
+            self._reminded = reminded
+            await self._save(SCHEDULE_REMINDED_KEY, reminded)  # до розсилки: без повторів
+        for item in due:
+            logger.info("Нагадування про відключення о %s", item.key)
+            await notify_schedule(bot, db.SCHEDULE_REMIND, outage_schedule.format_reminder(item, now))
+
+
+async def schedule_loop(bot: Bot, watch: ScheduleWatch) -> None:
+    logger.info("Фонова перевірка графіка відключень запущена (черга %s)", watch.group)
+    while True:
+        try:
+            await watch.tick(bot)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Помилка під час перевірки графіка відключень")
+        await asyncio.sleep(SCHEDULE_TICK)
 
 
 async def monitor_loop(bot: Bot, checker: LightChecker, tracker: StateTracker,

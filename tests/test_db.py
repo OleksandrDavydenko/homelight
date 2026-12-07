@@ -76,6 +76,39 @@ class DbTest(unittest.TestCase):
         db.update_subscription(12345, False)
         self.assertFalse(db.get_user_subscription(12345))
 
+    def test_schedule_subscriptions(self):
+        self.assertEqual(db.get_schedule_subscriptions(1), (False, False))  # немає в БД
+        db.set_schedule_subscription(1, "A", db.SCHEDULE_REMIND, True)
+        db.set_schedule_subscription(2, "B", db.SCHEDULE_UPDATES, True)
+        db.set_subscription(2, "B", True)
+        self.assertEqual(db.get_schedule_subscriptions(1), (True, False))
+        self.assertEqual(db.get_schedule_subscribers(db.SCHEDULE_REMIND), [1])
+        self.assertEqual(db.get_schedule_subscribers(db.SCHEDULE_UPDATES), [2])
+        self.assertFalse(db.get_user_subscription(1))  # на світло не підписує
+        db.set_schedule_subscription(1, "A", db.SCHEDULE_REMIND, False)
+        self.assertEqual(db.get_schedule_subscribers(db.SCHEDULE_REMIND), [])
+        with self.assertRaises(KeyError):
+            db.set_schedule_subscription(1, "A", "subscribed = TRUE; --", True)
+
+    def test_unsubscribe_all(self):
+        db.set_subscription(1, "A", True)
+        db.set_schedule_subscription(1, "A", db.SCHEDULE_REMIND, True)
+        db.set_schedule_subscription(1, "A", db.SCHEDULE_UPDATES, True)
+        db.unsubscribe_all(1)
+        self.assertFalse(db.get_user_subscription(1))
+        self.assertEqual(db.get_schedule_subscriptions(1), (False, False))
+
+    def test_init_db_adds_schedule_columns_to_old_table(self):
+        with contextlib.closing(self._connect()) as conn, conn, conn.cursor() as cur:
+            cur.execute("DROP TABLE usersLightBot;")
+            cur.execute("CREATE TABLE usersLightBot (id SERIAL PRIMARY KEY, telegram_id BIGINT UNIQUE "
+                        "NOT NULL, first_name VARCHAR(100), subscribed BOOLEAN DEFAULT FALSE);")
+            cur.execute("INSERT INTO usersLightBot (telegram_id, first_name, subscribed) "
+                        "VALUES (5, 'Old', TRUE);")
+        db.init_db()
+        self.assertEqual(db.get_schedule_subscriptions(5), (False, False))
+        self.assertTrue(db.get_user_subscription(5))
+
     def test_light_state_roundtrip(self):
         self.assertIsNone(db.get_light_state())
         offline = {"has_light": False, "since": 100, "offline": True, "light_since": 50}

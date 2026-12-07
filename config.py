@@ -1,4 +1,5 @@
 import os
+import re
 
 # Telegram
 TELEGRAM_TOKEN = os.getenv("BOT_TOKEN")
@@ -63,6 +64,25 @@ DATABASE_URL = os.getenv("DATABASE_URL")
 # Таймзона для відображення часу
 TIMEZONE = os.getenv("TIMEZONE", "Europe/Kyiv")
 
+# Графік відключень ДТЕК (розділ «📅 Графік відключень», див. README).
+# Джерело — відкритий проєкт outage-data-ua, що читає графік із сайту ДТЕК КРЕМ.
+SCHEDULE_URL = os.getenv(
+    "SCHEDULE_URL",
+    "https://raw.githubusercontent.com/uapowerguardkit/outage-data-ua/main/data/kyiv-region.json",
+).strip()
+
+
+def normalize_group(value: str | None) -> str | None:
+    """«2.1», «GPV2.1» → «2.1»; порожнє значення — None."""
+    group = (value or "").strip().upper().removeprefix("GPV").strip()
+    return group or None
+
+
+# Черга будинку; порожньо — розділ вимкнено
+SCHEDULE_GROUP = normalize_group(os.getenv("SCHEDULE_GROUP", "2.1"))
+# За скільки хвилин до відключення нагадувати
+SCHEDULE_REMIND_MINUTES = int(os.getenv("SCHEDULE_REMIND_MINUTES", "30"))
+
 _REQUIRED = {
     "BOT_TOKEN": TELEGRAM_TOKEN,
     "SHELLY_AUTH_KEY": SHELLY_AUTH_KEY,
@@ -75,6 +95,13 @@ def validate() -> None:
     missing = [name for name, value in _REQUIRED.items() if not value]
     if missing:
         raise SystemExit("Не задано змінні середовища: " + ", ".join(missing))
+    if SCHEDULE_GROUP and not re.fullmatch(r"\d+\.\d+", SCHEDULE_GROUP):
+        raise SystemExit(f"SCHEDULE_GROUP має бути чергою на кшталт 2.1, а не «{SCHEDULE_GROUP}»")
+    if SCHEDULE_GROUP and not SCHEDULE_URL:
+        raise SystemExit("SCHEDULE_URL порожній — задайте адресу графіка або вимкніть розділ "
+                         "порожнім SCHEDULE_GROUP")
+    if not 1 <= SCHEDULE_REMIND_MINUTES <= 180:
+        raise SystemExit("SCHEDULE_REMIND_MINUTES має бути від 1 до 180")
     if _INVALID_INTERNET_ALERT_IDS:
         raise SystemExit("INTERNET_ALERT_CHAT_IDS має містити Telegram ID через кому, "
                          "неправильні значення: " + ", ".join(_INVALID_INTERNET_ALERT_IDS))

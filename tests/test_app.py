@@ -13,6 +13,7 @@ import app
 import light_checker
 from light_checker import Reading, StateTracker
 from reserve import ReserveTracker
+from tests import test_schedule
 
 
 def make_update(user_id=7, first_name="Олена", text=None):
@@ -159,18 +160,18 @@ class HandlersTest(unittest.IsolatedAsyncioTestCase):
             chat=SimpleNamespace(id=7, type=ChatType.PRIVATE),
             new_chat_member=SimpleNamespace(status=ChatMemberStatus.BANNED),
         ))
-        with mock.patch.object(app.db, "update_subscription") as update_sub:
+        with mock.patch.object(app.db, "unsubscribe_all") as unsubscribe_all:
             await app.on_my_chat_member(update, make_context())
-        update_sub.assert_called_once_with(7, False)
+        unsubscribe_all.assert_called_once_with(7)  # і від світла, і від графіка
 
     async def test_unblocked_bot_does_nothing(self):
         update = SimpleNamespace(my_chat_member=SimpleNamespace(
             chat=SimpleNamespace(id=7, type=ChatType.PRIVATE),
             new_chat_member=SimpleNamespace(status=ChatMemberStatus.MEMBER),
         ))
-        with mock.patch.object(app.db, "update_subscription") as update_sub:
+        with mock.patch.object(app.db, "unsubscribe_all") as unsubscribe_all:
             await app.on_my_chat_member(update, make_context())
-        update_sub.assert_not_called()
+        unsubscribe_all.assert_not_called()
 
 
 def router_checker(result=None, online=True, host="195.0.2.10", trusted=True):
@@ -313,6 +314,111 @@ class TestmodeCommandTest(unittest.IsolatedAsyncioTestCase):
         texts, set_setting = await self.run_testmode(["maybe"])
         set_setting.assert_not_called()
         self.assertIn("Не зрозумів", texts[0])
+
+
+class FakeScheduleWatch:
+    def __init__(self, schedule):
+        self.schedule = schedule
+        self.get = mock.AsyncMock(return_value=schedule)
+
+
+class ScheduleSectionTest(unittest.IsolatedAsyncioTestCase):
+    """Розділ «📅 Графік відключень»: для всіх, дві окремі підписки."""
+
+    def setUp(self):
+        self.schedule = test_schedule.parsed()
+        self.watch = FakeScheduleWatch(self.schedule)
+        self.subscriptions = (False, True)
+        patches = [
+            mock.patch.object(app.db, "get_schedule_subscriptions",
+                              side_effect=lambda uid: self.subscriptions),
+            mock.patch.object(app.db, "set_schedule_subscription"),
+            mock.patch.object(app.time, "time", return_value=test_schedule.at(test_schedule.DAY1, 9)),
+            mock.patch.object(app.outage_schedule, "_tz", return_value=test_schedule.TZ),
+        ]
+        for patcher in patches:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    @staticmethod
+    def buttons(markup):
+        return [(b.text, b.callback_data) for row in markup.inline_keyboard for b in row]
+
+    async def test_button_shows_schedule_and_subscriptions(self):
+        update = make_update(user_id=123, text=app.BTN_SCHEDULE)
+        await app.schedule_command(update, make_context(schedule_watch=self.watch))
+        call = update.effective_message.reply_text.call_args
+        text = call.args[0]
+        self.assertTrue(text.startswith("📅 Графік відключень · черга 2.1\n\n"
+                                        "🟢 Зараз за графіком світло є — відключення о 10:00"))
+        self.assertIn("⏰ нагадаю за 30 хв до кожного відключення", text)
+        self.assertEqual(self.buttons(call.kwargs["reply_markup"]), [
+            ("⏰ Нагадування перед відключенням: ❌", "sch:remind"),
+            ("📅 Новий і змінений графік: ✅", "sch:updates"),
+            ("🔄 Оновити", "sch:refresh"),
+        ])
+        self.watch.get.assert_awaited_once_with(max_age=app.broadcaster.SCHEDULE_FETCH_INTERVAL)
+
+    async def test_unavailable(self):
+        self.watch = FakeScheduleWatch(None)
+        update = make_update()
+        await app.schedule_command(update, make_context(schedule_watch=self.watch))
+        self.assertTrue(reply_texts(update)[0].startswith(app.SCHEDULE_UNAVAILABLE))
+
+        update = make_update()
+        with mock.patch.object(app.db, "get_user_subscription", return_value=False):
+            await app.schedule_command(update, make_context())
+        self.assertEqual(reply_texts(update), ["Графік відключень зараз недоступний."])
+
+    async def press(self, data):
+        query = SimpleNamespace(data=data, from_user=SimpleNamespace(id=123, first_name="Олена"),
+                                answer=mock.AsyncMock(), edit_message_text=mock.AsyncMock())
+        context = SimpleNamespace(bot_data={"schedule_watch": self.watch})
+        await app.schedule_callback(SimpleNamespace(callback_query=query), context)
+        return query
+
+    async def test_toggle_reminders(self):
+        query = await self.press("sch:remind")
+        app.db.set_schedule_subscription.assert_called_once_with(123, "Олена", "remind", True)
+        query.answer.assert_awaited_once_with("✅ Нагадуватиму за 30 хв до кожного відключення")
+        self.assertIn("📅 Графік відключень", query.edit_message_text.call_args.args[0])
+
+    async def test_toggle_updates_off(self):
+        query = await self.press("sch:updates")
+        app.db.set_schedule_subscription.assert_called_once_with(123, "Олена", "updates", False)
+        query.answer.assert_awaited_once_with("Повідомлення про графік вимкнено")
+
+    async def test_refresh_fetches_fresh_data(self):
+        query = await self.press("sch:refresh")
+        app.db.set_schedule_subscription.assert_not_called()
+        self.watch.get.assert_awaited_once_with(max_age=app.SCHEDULE_REFRESH_SECONDS)
+        query.answer.assert_awaited_once_with(None)
+
+    async def test_unchanged_message_is_fine(self):
+        self.watch.get = mock.AsyncMock(return_value=self.schedule)
+        query = SimpleNamespace(data="sch:refresh", from_user=SimpleNamespace(id=1, first_name=""),
+                                answer=mock.AsyncMock(),
+                                edit_message_text=mock.AsyncMock(
+                                    side_effect=app.BadRequest("Message is not modified")))
+        await app.schedule_callback(SimpleNamespace(callback_query=query),
+                                    SimpleNamespace(bot_data={"schedule_watch": self.watch}))
+
+    def test_keyboard_has_schedule_button(self):
+        rows = [[b.text for b in row] for row in app.build_keyboard(False).keyboard]
+        self.assertEqual(rows[2], [app.BTN_SCHEDULE, app.BTN_INFO])
+        rows = [[b.text for b in row] for row in app.build_keyboard(False, schedule=False).keyboard]
+        self.assertEqual(rows[2], [app.BTN_INFO])
+
+    def test_handlers_only_when_enabled(self):
+        def commands(group):
+            with mock.patch.object(app.config, "TELEGRAM_TOKEN", "123:abc"), \
+                    mock.patch.object(app.config, "ADMIN_CHAT_ID", None), \
+                    mock.patch.object(app.config, "SCHEDULE_GROUP", group):
+                application = app.build_application()
+            return [c for h in application.handlers[0] if isinstance(h, CommandHandler)
+                    for c in h.commands]
+        self.assertIn("schedule", commands("2.1"))
+        self.assertNotIn("schedule", commands(None))
 
 
 NAMES = {111: "Олена", 222: "Петро", 333: "Іван", 777: "Власник"}
@@ -550,7 +656,8 @@ class AdminOnlyTest(unittest.TestCase):
             with mock.patch.object(app.config, "TELEGRAM_TOKEN", "123:abc"), \
                     mock.patch.object(app.config, "ADMIN_CHAT_ID", admin_id):
                 application = app.build_application()
-            return [h for h in application.handlers[0] if isinstance(h, CallbackQueryHandler)]
+            return [h for h in application.handlers[0] if isinstance(h, CallbackQueryHandler)
+                    and h.pattern.pattern == r"^adm:"]
         self.assertEqual(len(callback_handlers(777)), 1)
         self.assertEqual(callback_handlers(None), [])
 
@@ -570,7 +677,17 @@ class AdminOnlyTest(unittest.TestCase):
             self.assertFalse(app.is_admin(777))
 
 
+async def fake_schedule_loop(bot, watch):
+    await asyncio.Event().wait()
+
+
 class LifecycleTest(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        # Без справжніх запитів графіка під час тестів запуску
+        patcher = mock.patch.object(app.broadcaster, "schedule_loop", fake_schedule_loop)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     async def test_monitor_starts_even_if_menu_fails_and_stops_cleanly(self):
         started = asyncio.Event()
 
@@ -600,8 +717,11 @@ class LifecycleTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((tracker.has_light, tracker.since), (False, 123))
 
         task = application.bot_data["monitor_task"]
+        schedule_task = application.bot_data["schedule_task"]
+        self.assertIsInstance(application.bot_data["schedule_watch"], app.broadcaster.ScheduleWatch)
         await app.post_stop(application)
         self.assertTrue(task.cancelled())
+        self.assertTrue(schedule_task.cancelled())
 
     async def test_admin_gets_router_menu_on_start(self):
         async def fake_monitor(*args):
@@ -619,7 +739,7 @@ class LifecycleTest(unittest.IsolatedAsyncioTestCase):
         admin_call = application.bot.set_my_commands.call_args_list[-1]
         self.assertEqual(admin_call.kwargs["scope"].chat_id, 777)
         self.assertEqual([c.command for c in admin_call.args[0]],
-                         ["unsubscribe", "check", "help", "router", "testmode", "special"])
+                         ["unsubscribe", "check", "schedule", "help", "router", "testmode", "special"])
 
     async def test_reserve_watch_created_with_plug_mac(self):
         captured = {}
@@ -686,7 +806,7 @@ class LifecycleTest(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(app.config, "TELEGRAM_TOKEN", "123:abc"), \
                 mock.patch.object(app.config, "ADMIN_CHAT_ID", None):
             application = app.build_application()
-        self.assertEqual(len(application.handlers[0]), 11)
+        self.assertEqual(len(application.handlers[0]), 14)
         self.assertEqual(len(application.error_handlers), 1)
 
 

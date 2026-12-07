@@ -20,6 +20,11 @@ POOL_MAX_CONNECTIONS = 5
 
 _CONNECTION_ERRORS = (psycopg2.OperationalError, psycopg2.InterfaceError)
 
+# Підписки на графік відключень: вид → колонка
+SCHEDULE_REMIND = "remind"    # нагадування перед відключенням
+SCHEDULE_UPDATES = "updates"  # новий і змінений графік
+SCHEDULE_COLUMNS = {SCHEDULE_REMIND: "schedule_remind", SCHEDULE_UPDATES: "schedule_updates"}
+
 _pool = None
 _pool_lock = threading.Lock()
 # ThreadedConnectionPool не чекає на вільне з'єднання, а одразу кидає PoolError,
@@ -91,8 +96,12 @@ def init_db() -> None:
                 username VARCHAR(64)
             );
         """)
-        # Для таблиці, створеної попередньою версією без username
+        # Для таблиці, створеної попередньою версією без цих колонок
         cursor.execute("ALTER TABLE usersLightBot ADD COLUMN IF NOT EXISTS username VARCHAR(64);")
+        # Підписки на графік відключень (окремо від сповіщень про світло)
+        for column in SCHEDULE_COLUMNS.values():
+            cursor.execute(f"ALTER TABLE usersLightBot ADD COLUMN IF NOT EXISTS "
+                           f"{column} BOOLEAN NOT NULL DEFAULT FALSE;")
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS light_state (
                 id SMALLINT PRIMARY KEY DEFAULT 1 CHECK (id = 1),
@@ -173,6 +182,50 @@ def get_all_subscribed_users() -> list[int]:
     """telegram_id всіх підписаних користувачів."""
     def query(cursor):
         cursor.execute("SELECT telegram_id FROM usersLightBot WHERE subscribed = TRUE;")
+        return [row[0] for row in cursor.fetchall()]
+    return _run(query)
+
+
+def unsubscribe_all(telegram_id: int) -> None:
+    """Вимикає всі підписки: на світло й на графік (наприклад, коли користувач заблокував бота)."""
+    _run(lambda cursor: cursor.execute(
+        "UPDATE usersLightBot SET subscribed = FALSE, schedule_remind = FALSE, "
+        "schedule_updates = FALSE WHERE telegram_id = %s;",
+        (telegram_id,),
+    ))
+    logger.info("Усі підписки %s вимкнено", telegram_id)
+
+
+def get_schedule_subscriptions(telegram_id: int) -> tuple[bool, bool]:
+    """(нагадування, новий і змінений графік); (False, False), якщо користувача немає."""
+    def query(cursor):
+        cursor.execute(
+            "SELECT schedule_remind, schedule_updates FROM usersLightBot WHERE telegram_id = %s;",
+            (telegram_id,),
+        )
+        row = cursor.fetchone()
+        return (bool(row[0]), bool(row[1])) if row else (False, False)
+    return _run(query)
+
+
+def set_schedule_subscription(telegram_id: int, first_name: str, kind: str, enabled: bool) -> None:
+    """Додає користувача (якщо треба) і вмикає чи вимикає підписку на графік."""
+    column = SCHEDULE_COLUMNS[kind]  # назва колонки лише зі списку, не від користувача
+    _run(lambda cursor: cursor.execute(f"""
+        INSERT INTO usersLightBot (telegram_id, first_name, subscribed, {column})
+        VALUES (%s, %s, FALSE, %s)
+        ON CONFLICT (telegram_id) DO UPDATE
+            SET {column} = EXCLUDED.{column}, first_name = EXCLUDED.first_name;
+    """, (telegram_id, (first_name or "")[:100], enabled)))
+    logger.info("Підписка на графік (%s) %s -> %s", kind, telegram_id, enabled)
+
+
+def get_schedule_subscribers(kind: str) -> list[int]:
+    """telegram_id підписаних на графік певного виду."""
+    column = SCHEDULE_COLUMNS[kind]
+
+    def query(cursor):
+        cursor.execute(f"SELECT telegram_id FROM usersLightBot WHERE {column} = TRUE;")
         return [row[0] for row in cursor.fetchall()]
     return _run(query)
 
