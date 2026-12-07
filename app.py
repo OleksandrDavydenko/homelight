@@ -45,7 +45,7 @@ from reserve import ReserveTracker, format_reserve_status
 logger = logging.getLogger(__name__)
 
 # Кнопка «Перевірити»: швидше за фонову перевірку, щоб користувач не чекав довго
-CHECK_CACHE_SECONDS = 30
+CHECK_CACHE_SECONDS = 15
 CHECK_ATTEMPTS = 2
 CHECK_TIMEOUT = 8
 
@@ -78,6 +78,23 @@ def chat_commands(subscribed: bool, admin: bool = False) -> list[BotCommand]:
 
 def is_admin(user_id: int) -> bool:
     return bool(config.ADMIN_CHAT_ID) and user_id == config.ADMIN_CHAT_ID
+
+
+def is_special(user_id: int, bot_data: dict) -> bool:
+    """Власник або спеціальний користувач (/special, INTERNET_ALERT_CHAT_IDS): бачить подробиці."""
+    if is_admin(user_id):
+        return True
+    watch = bot_data.get("internet_watch")
+    return watch is not None and user_id in watch.chat_ids
+
+
+def apply_special_ids(bot_data: dict, db_ids: list[int]) -> None:
+    """Оновлює отримувачів службових повідомлень (інтернет, резерв) без перезапуску."""
+    recipients = admins.recipients(db_ids)
+    for key in ("internet_watch", "reserve_watch"):
+        watch = bot_data.get(key)
+        if watch is not None:
+            watch.chat_ids = list(recipients)
 
 
 async def update_chat_commands(bot, chat_id: int, subscribed: bool) -> None:
@@ -136,10 +153,11 @@ async def check(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         max_age=CHECK_CACHE_SECONDS, attempts=CHECK_ATTEMPTS, timeout=CHECK_TIMEOUT,
     )
     now = int(time.time())
-    text = format_status_message(reading, tracker, now)
+    # Подробиці (датчик, інтернет у будинку, резерв) — лише спеціальним користувачам
+    detailed = is_special(user.id, context.bot_data)
+    text = format_status_message(reading, tracker, now, detailed=detailed)
     reserve_watch = context.bot_data.get("reserve_watch")
-    if reserve_watch is not None and is_admin(user.id):
-        # Резерв — лише для власника
+    if reserve_watch is not None and detailed:
         reserve_line = format_reserve_status(reserve_watch.tracker, now)
         if reserve_line:
             text += "\n\n" + reserve_line
@@ -225,7 +243,7 @@ def describe_latency(latencies: list[float], lost: int) -> str:
 
 
 TESTMODE_USAGE = (
-    "/testmode on — увімкнути: сповіщення про світло отримуєте лише ви\n"
+    "/testmode on — увімкнути: усі сповіщення (світло, інтернет, резерв) отримуєте лише ви\n"
     "/testmode off — вимкнути: сповіщення знову отримують усі підписники"
 )
 
@@ -239,7 +257,7 @@ async def testmode_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 
     if not args:
         enabled = await asyncio.to_thread(broadcaster.is_test_mode)
-        state = ("🧪 Тестовий режим увімкнено: сповіщення отримуєте лише ви." if enabled
+        state = ("🧪 Тестовий режим увімкнено: усі сповіщення отримуєте лише ви." if enabled
                  else "Тестовий режим вимкнено: сповіщення отримують усі підписники.")
         await message.reply_text(f"{state}\n\n{TESTMODE_USAGE}")
         return
@@ -250,8 +268,8 @@ async def testmode_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     enabled = args[0] == "on"
     await asyncio.to_thread(broadcaster.set_test_mode, enabled)
     if enabled:
-        await message.reply_text("🧪 Тестовий режим увімкнено. Сповіщення про світло тепер отримуєте "
-                                 "лише ви, підписники нічого не отримують.\n"
+        await message.reply_text("🧪 Тестовий режим увімкнено. Усі сповіщення (світло, інтернет, "
+                                 "резерв) тепер отримуєте лише ви, інші нічого не отримують.\n"
                                  "Вимкнути: /testmode off")
     else:
         await message.reply_text("✅ Тестовий режим вимкнено. Сповіщення знову отримують усі підписники.")
@@ -313,11 +331,12 @@ async def router_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     await message.reply_text(text)
 
 
-# ---------- /special: спеціальні користувачі (отримують повідомлення про інтернет) ----------
+# ---------- /special: спеціальні користувачі (службові повідомлення й подробиці) ----------
 
 ADD_PAGE_SIZE = 8  # скільки користувачів показувати на одній сторінці «➕ Додати»
-WELCOME_ADMIN = ("👋 Вас додано до спеціальних користувачів: ви отримуватимете повідомлення, "
-                 "коли вдома зникає й повертається інтернет.")
+WELCOME_ADMIN = ("👋 Вас додано до спеціальних користувачів: ви отримуватимете службові "
+                 "повідомлення — коли вдома зникає й повертається інтернет і коли вмикається "
+                 "й вимикається резерв.")
 WELCOME_ADMIN_SUBSCRIBE = ("\n\nВони надходять лише тим, хто підписаний на сповіщення про світло, — "
                            "натисніть «🔔 Підписатись».")
 NOT_SUBSCRIBED_MARK = "🔕"
@@ -362,7 +381,8 @@ async def admins_view() -> tuple[str, InlineKeyboardMarkup]:
     def mark(user_id: int) -> str:
         return "" if user_id in subscribed else f" {NOT_SUBSCRIBED_MARK}"
 
-    lines = ["👥 Спеціальні користувачі\nОтримують повідомлення про зникнення й відновлення інтернету вдома:",
+    lines = ["👥 Спеціальні користувачі\nОтримують службові повідомлення (інтернет удома, резерв) "
+             "і бачать подробиці в «Перевірити»:",
              f"• Ви (власник){mark(config.ADMIN_CHAT_ID)}"]
     buttons = []
     for user_id in others:
@@ -374,7 +394,7 @@ async def admins_view() -> tuple[str, InlineKeyboardMarkup]:
             lines.append(f"• {label}{mark(user_id)} (задано в Heroku)")
     if any(mark(i) for i in [config.ADMIN_CHAT_ID, *others]):
         lines.append(f"\n{NOT_SUBSCRIBED_MARK} — не підписані на сповіщення про світло, тому "
-                     "повідомлень про інтернет не отримують.")
+                     "службових повідомлень не отримують.")
     if not others:
         lines.append("\nЩоб додати людину, попросіть її натиснути /start у боті, "
                      "а потім натисніть «➕ Додати».")
@@ -383,7 +403,7 @@ async def admins_view() -> tuple[str, InlineKeyboardMarkup]:
 
 
 async def add_admin_view(page: int = 0) -> tuple[str, InlineKeyboardMarkup]:
-    """Користувачі, які ще не отримують повідомлень про інтернет, сторінками (новіші першими)."""
+    """Користувачі, які ще не спеціальні, сторінками (новіші першими)."""
     current = admins.recipients(await asyncio.to_thread(admins.load_ids))
     total = await asyncio.to_thread(db.count_users, current)
     pages = max(1, -(-total // ADD_PAGE_SIZE))  # округлення вгору
@@ -399,7 +419,7 @@ async def add_admin_view(page: int = 0) -> tuple[str, InlineKeyboardMarkup]:
                 "Нові користувачі — вгорі.")
         if len(subscribed) < len(users):
             text += (f"\n{NOT_SUBSCRIBED_MARK} — ще не підписані на сповіщення про світло: "
-                     "повідомлення про інтернет отримуватимуть, коли підпишуться.")
+                     "службові повідомлення отримуватимуть, коли підпишуться.")
         if pages > 1:
             text += f"\n\nСторінка {page + 1} з {pages} (усього {total})."
     else:
@@ -460,15 +480,13 @@ async def admins_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                     await context.bot.send_message(chat_id=user_id, text=welcome)
                 except TelegramError as e:
                     logger.warning("Не вдалося привітати нового спеціального користувача %s: %s", user_id, e)
-            popup = (f"✅ {label} тепер отримує повідомлення про інтернет" if is_subscribed
+            popup = (f"✅ {label} тепер отримує службові повідомлення" if is_subscribed
                      else f"✅ {label} додано. Повідомлення отримуватиме, коли підпишеться")
         else:
             ids = [i for i in ids if i != user_id]
             popup = f"Видалено: {label}"
         await asyncio.to_thread(admins.save_ids, ids)
-        watch = context.bot_data.get("internet_watch")
-        if watch is not None:
-            watch.chat_ids = admins.recipients(ids)
+        apply_special_ids(context.bot_data, ids)
         text, markup = await admins_view()
     elif action == "add":
         page = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
@@ -511,15 +529,16 @@ async def post_init(app: Application) -> None:
     await asyncio.to_thread(db.init_db)
     state = await asyncio.to_thread(db.get_light_state)
 
-    reserve_watch = await create_reserve_watch()
+    db_admin_ids = await asyncio.to_thread(admins.load_ids)
+    special = admins.recipients(db_admin_ids)
+    reserve_watch = await create_reserve_watch(special)
     checker = LightChecker(plug_mac=config.PLUG_MAC if reserve_watch is not None else None)
     tracker = StateTracker.from_dict(state)
     admin_watch = broadcaster.AdminWatch(config.ADMIN_CHAT_ID)
-    db_admin_ids = await asyncio.to_thread(admins.load_ids)
-    internet_watch = broadcaster.InternetWatch(admins.recipients(db_admin_ids))
+    internet_watch = broadcaster.InternetWatch(special)
     app.bot_data["checker"] = checker
     app.bot_data["tracker"] = tracker
-    # /special змінює список отримувачів на льоту, без перезапуску
+    # /special змінює списки отримувачів на льоту, без перезапуску (apply_special_ids)
     app.bot_data["internet_watch"] = internet_watch
     app.bot_data["reserve_watch"] = reserve_watch
     app.bot_data["monitor_task"] = asyncio.create_task(
@@ -531,7 +550,7 @@ async def post_init(app: Application) -> None:
     if not config.ADMIN_CHAT_ID:
         logger.info("ADMIN_CHAT_ID не задано — службові сповіщення власнику вимкнені")
     if await asyncio.to_thread(broadcaster.is_test_mode):
-        logger.warning("🧪 Тестовий режим увімкнено: сповіщення про світло отримує лише власник "
+        logger.warning("🧪 Тестовий режим увімкнено: усі сповіщення отримує лише власник "
                        "(вимкнути: /testmode off)")
     await log_router_check(checker)
 
@@ -549,12 +568,13 @@ async def post_init(app: Application) -> None:
             logger.exception("Не вдалося встановити меню команд власника")
 
 
-async def create_reserve_watch() -> "broadcaster.ReserveWatch | None":
-    """Повідомлення власнику про резерв, якщо задано PLUG_MAC і ADMIN_CHAT_ID."""
+async def create_reserve_watch(chat_ids: list[int]) -> "broadcaster.ReserveWatch | None":
+    """Повідомлення про резерв спеціальним користувачам (chat_ids), якщо задано PLUG_MAC."""
     if not config.PLUG_MAC:
         return None
-    if not config.ADMIN_CHAT_ID:
-        logger.warning("PLUG_MAC задано, але ADMIN_CHAT_ID немає — повідомлення про резерв вимкнені")
+    if not chat_ids:
+        logger.warning("PLUG_MAC задано, але немає ні власника (ADMIN_CHAT_ID), ні спеціальних "
+                       "користувачів — повідомлення про резерв вимкнені")
         return None
     if config.PLUG_MAC == config.TARGET_MAC:
         logger.warning("PLUG_MAC збігається з TARGET_MAC — повідомлення про резерв вимкнені "
@@ -568,7 +588,7 @@ async def create_reserve_watch() -> "broadcaster.ReserveWatch | None":
     tracker = ReserveTracker.from_dict(state)
     logger.info("Повідомлення про резерв увімкнені%s",
                 " (зараз резерв)" if tracker.on else "")
-    return broadcaster.ReserveWatch(config.ADMIN_CHAT_ID, tracker)
+    return broadcaster.ReserveWatch(chat_ids, tracker)
 
 
 async def log_router_check(checker: LightChecker) -> None:

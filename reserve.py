@@ -1,4 +1,4 @@
-"""Робота на резерві — повідомлення лише власнику. Чиста логіка, без мережі й БД.
+"""Робота на резерві — повідомлення спеціальним користувачам. Чиста логіка, без мережі й БД.
 
 Модуль у щитку (TARGET_MAC) стоїть на лінії міста до перемикача «місто — резерв»,
 тож показує, чи є світло від міста (його стан веде StateTracker). Розетка
@@ -24,16 +24,18 @@ START_CONFIRM секунд, а модуль весь цей час не на з�
 import logging
 from dataclasses import dataclass
 
-from light_checker import OFFLINE_CONFIRM_SECONDS, Reading, format_duration, format_moment
+from light_checker import Reading, format_duration, format_moment
 
 logger = logging.getLogger(__name__)
 
-# с; бот помічає зміни із затримкою (до інтервалу перевірки), тож момент
-# відключення чи повернення міста відомий з такою точністю
+# с; момент відключення міста бот знає із затримкою: Shelly Cloud помічає зникнення
+# модуля не одразу, плюс інтервал перевірки. Тому порівняння з ним — з таким допуском
 BOOT_TOLERANCE = 120
 SAME_BOOT_TOLERANCE = 60   # с; той самий запуск розетки (похибка годинників)
-OFFLINE_CONFIRM = OFFLINE_CONFIRM_SECONDS  # с без живлення розетки, після яких резерв вимкнено
-START_CONFIRM = OFFLINE_CONFIRM_SECONDS    # с під напругою без міста, після яких це резерв
+OFFLINE_CONFIRM = 90       # с без живлення розетки, після яких резерв вимкнено
+# с від запуску розетки без міста, після яких це резерв. Коли місто повертається,
+# модуль виходить на зв'язок за десятки секунд, тож за цей час його вже видно
+START_CONFIRM = 90
 
 STARTED = "started"                    # перейшли на резерв
 CITY_BACK = "city_back"                # місто повернулося, а ви ще на резерві
@@ -237,26 +239,28 @@ def _period(event: ReserveEvent, now: int) -> str:
 
 
 def format_reserve_event(event: ReserveEvent, now: int) -> str:
-    """Текст повідомлення власнику. Без назв пристроїв."""
+    """Текст повідомлення спеціальним користувачам (BOILER_ON — лише власнику).
+
+    Без назв пристроїв і без звертання «ви»: повідомлення отримує вся родина.
+    Попередження про ввімкнений бойлер у STARTED не входить — його окремо
+    отримує власник (див. BOILER_ON).
+    """
     if event.kind == STARTED:
-        lines = ["🔋 Ви перейшли на резерв", "",
+        lines = ["🔋 Вдома увімкнено резерв", "",
                  f"Резерв увімкнено: {format_moment(event.since, now)}"]
         if event.city_since is not None:
             lines.append(f"Світла від міста немає з {format_moment(event.city_since, now)}.")
         if event.boiler_on is False:
             lines.append("♨️ Бойлер вимкнено — на резерві він не вмикається.")
-        elif event.boiler_on is True:
-            lines.append("⚠️ Бойлер увімкнено! На резерві він має бути вимкнений — "
-                         "вимкніть його в застосунку.")
         return "\n".join(lines)
 
     if event.kind == CITY_BACK:
-        return ("🟢 Світло від міста повернулося, а ви ще на резерві — можна перемикатися.\n"
+        return ("🟢 Світло від міста повернулося, а вдома ще резерв — можна перемикатися.\n"
                 f"На резерві вже {format_duration(now - event.since)} "
                 f"(з {format_moment(event.since, now)}).")
 
     if event.kind == SWITCHED_TO_CITY:
-        return "✅ Ви перейшли з резерву на світло від міста\n\n" + _period(event, now)
+        return "✅ Вдома знову світло від міста\n\n" + _period(event, now)
 
     if event.kind == STOPPED:
         city = "Світло від міста є." if event.city_has_light else "Світла від міста досі немає."
@@ -268,20 +272,20 @@ def format_reserve_event(event: ReserveEvent, now: int) -> str:
                 f"({format_duration(now - event.since)}).")
 
     if event.kind == NOT_RESERVE:
-        return ("ℹ️ Ви не переходили на резерв — світло від міста повернулося, "
+        return ("ℹ️ Резерву не було — світло від міста повернулося, "
                 "просто датчик світла довше виходив на зв'язок.\n"
                 "Попереднє повідомлення про резерв було помилковим.")
 
     if event.kind == BOILER_ON:
-        return ("⚠️ Бойлер увімкнувся, хоча ви на резерві.\n"
+        return ("⚠️ Бойлер увімкнувся, хоча вдома резерв.\n"
                 "Схоже, скрипт бойлера на розетці не працює — вимкніть бойлер у застосунку.")
 
     raise ValueError(f"Невідома подія резерву: {event.kind}")
 
 
 def format_reserve_status(tracker: ReserveTracker, now: int) -> str | None:
-    """Рядок для власника у відповіді «Перевірити»; None — не на резерві."""
+    """Рядок для спеціальних користувачів у відповіді «Перевірити»; None — не на резерві."""
     if not tracker.on or tracker.since is None:
         return None
-    return (f"🔋 Ви на резерві з {format_moment(tracker.since, now)} "
+    return (f"🔋 Вдома резерв з {format_moment(tracker.since, now)} "
             f"({format_duration(now - tracker.since)}).")

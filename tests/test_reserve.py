@@ -43,8 +43,9 @@ class ReserveTrackerTest(unittest.TestCase):
         return events[0]
 
     def test_start_on_reserve(self):
-        # Перші хвилини після появи напруги — ще не резерв (модуль міста може виходити на зв'язок)
-        self.assertEqual(self.observe(plug_on(T0 + 600, T0 + 700), False, T0, T0 + 700), [])
+        # Перші секунди після появи напруги — ще не резерв (модуль міста може виходити на зв'язок)
+        early = T0 + 600 + START_CONFIRM - 10
+        self.assertEqual(self.observe(plug_on(T0 + 600, early), False, T0, early), [])
         self.assertFalse(self.tracker.on)
         event = self.start_reserve()
         self.assertEqual(event.since, T0 + 600)  # момент перемикання — запуск розетки
@@ -52,7 +53,14 @@ class ReserveTrackerTest(unittest.TestCase):
         self.assertIs(event.boiler_on, False)
         self.assertTrue(self.tracker.on)
         # Повторне читання — без нових повідомлень
-        self.assertEqual(self.observe(plug_on(T0 + 600, T0 + 800), False, T0, T0 + 800), [])
+        later = T0 + 600 + START_CONFIRM + 30
+        self.assertEqual(self.observe(plug_on(T0 + 600, later), False, T0, later), [])
+
+    def test_reserve_counted_after_90_seconds(self):
+        boot = T0 + 600
+        self.assertEqual(self.observe(plug_on(boot, boot + 89), False, T0, boot + 89), [])
+        events = self.observe(plug_on(boot, boot + 90), False, T0, boot + 90)
+        self.assertEqual([e.kind for e in events], [STARTED])
 
     def test_no_reserve_while_plug_without_power(self):
         self.assertEqual(self.observe(plug_off(T0 + 100), False, T0, T0 + 100), [])
@@ -73,8 +81,9 @@ class ReserveTrackerTest(unittest.TestCase):
 
     def test_quick_switch_before_bot_noticed_outage(self):
         # Перемкнулися швидше, ніж бот помітив відключення
-        self.assertEqual(self.observe(plug_on(T0 - 60, T0 + 30), False, T0, T0 + 30), [])
-        events = self.observe(plug_on(T0 - 60, T0 + 130), False, T0, T0 + 130)
+        early, later = T0 - 60 + START_CONFIRM - 10, T0 - 60 + START_CONFIRM + 10
+        self.assertEqual(self.observe(plug_on(T0 - 60, early), False, T0, early), [])
+        events = self.observe(plug_on(T0 - 60, later), False, T0, later)
         self.assertEqual([e.kind for e in events], [STARTED])
         self.assertEqual(events[0].since, T0 - 60)
 
@@ -127,7 +136,8 @@ class ReserveTrackerTest(unittest.TestCase):
         self.observe(plug_on(T0 + 600, T0 + 3000), False, T0, T0 + 3000)
         first_off = T0 + 3090
         self.assertEqual(self.observe(plug_off(first_off), False, T0, first_off), [])
-        self.assertEqual(self.observe(plug_off(first_off + 90), False, T0, first_off + 90), [])
+        almost = first_off + OFFLINE_CONFIRM - 10
+        self.assertEqual(self.observe(plug_off(almost), False, T0, almost), [])
         events = self.observe(plug_off(first_off + OFFLINE_CONFIRM), False, T0,
                               first_off + OFFLINE_CONFIRM)
         self.assertEqual([e.kind for e in events], [STOPPED])
@@ -141,7 +151,8 @@ class ReserveTrackerTest(unittest.TestCase):
         self.assertEqual(self.observe(plug_on(T0 + 600, T0 + 890), False, T0, T0 + 890), [])
         # Лічильник зникнення скинуто
         self.observe(plug_off(T0 + 980), False, T0, T0 + 980)
-        self.assertEqual(self.observe(plug_off(T0 + 1100), False, T0, T0 + 1100), [])
+        almost = T0 + 980 + OFFLINE_CONFIRM - 10
+        self.assertEqual(self.observe(plug_off(almost), False, T0, almost), [])
         self.assertTrue(self.tracker.on)
 
     def test_no_internet_means_unknown(self):
@@ -211,8 +222,9 @@ class ReserveTrackerTest(unittest.TestCase):
     def test_module_very_late_after_city_return_is_corrected(self):
         back = T0 + 3600
         self.observe(plug_on(back, back + 30), False, T0, back + 30, city_online=False)
-        events = self.observe(plug_on(back, back + 200), False, T0, back + 200, city_online=False)
-        self.assertEqual([e.kind for e in events], [STARTED])  # модуль не на зв'язку понад 3 хв
+        late = back + START_CONFIRM + 20
+        events = self.observe(plug_on(back, late), False, T0, late, city_online=False)
+        self.assertEqual([e.kind for e in events], [STARTED])  # модуль не на зв'язку довше START_CONFIRM
         # Модуль нарешті на зв'язку: увімкнувся разом із розеткою — резерву не було
         events = self.observe(plug_on(back, back + 400), True, back + 3, back + 400, city_online=True)
         self.assertEqual([e.kind for e in events], [NOT_RESERVE])
@@ -246,15 +258,16 @@ class FormatTest(unittest.TestCase):
 
     def test_started(self):
         text = self.text(STARTED, boiler_on=False)
-        self.assertTrue(text.startswith("🔋 Ви перейшли на резерв"))
+        self.assertTrue(text.startswith("🔋 Вдома увімкнено резерв"))
         self.assertIn("Резерв увімкнено:", text)
         self.assertIn("Світла від міста немає з", text)
         self.assertIn("♨️ Бойлер вимкнено", text)
-        self.assertIn("⚠️ Бойлер увімкнено", self.text(STARTED, boiler_on=True))
+        # Попередження про ввімкнений бойлер окремо отримує лише власник (BOILER_ON)
+        self.assertNotIn("Бойлер", self.text(STARTED, boiler_on=True))
         self.assertNotIn("Бойлер", self.text(STARTED, boiler_on=None))
 
     def test_end_messages_have_period(self):
-        for kind, title in ((SWITCHED_TO_CITY, "✅ Ви перейшли з резерву на світло від міста"),
+        for kind, title in ((SWITCHED_TO_CITY, "✅ Вдома знову світло від міста"),
                             (STOPPED, "🪫 Резерв вимкнено")):
             text = self.text(kind, at=T0 + 600 + 8400)
             self.assertTrue(text.startswith(title))
@@ -268,11 +281,14 @@ class FormatTest(unittest.TestCase):
         self.assertIn("можна перемикатися", self.text(CITY_BACK, city_has_light=True))
         self.assertIn("Резерв не вимикався", self.text(RESUMED))
         self.assertIn("Бойлер увімкнувся", self.text(BOILER_ON))
-        self.assertIn("не переходили на резерв", self.text(NOT_RESERVE))
+        self.assertIn("Резерву не було", self.text(NOT_RESERVE))
 
-    def test_no_device_names(self):
+    def test_no_device_names_and_neutral_wording(self):
+        # Повідомлення отримує вся родина: без назв пристроїв і без звертання «ви»
         for kind in (STARTED, CITY_BACK, SWITCHED_TO_CITY, STOPPED, RESUMED, BOILER_ON, NOT_RESERVE):
-            self.assertNotIn("shelly", self.text(kind, boiler_on=True).lower())
+            text = self.text(kind, boiler_on=True)
+            self.assertNotIn("shelly", text.lower())
+            self.assertNotRegex(text, r"(?i)\bви\b")
 
     def test_unknown_kind(self):
         with self.assertRaises(ValueError):
@@ -281,13 +297,17 @@ class FormatTest(unittest.TestCase):
     def test_status_line(self):
         self.assertIsNone(format_reserve_status(ReserveTracker(), self.NOW))
         line = format_reserve_status(ReserveTracker(on=True, since=self.NOW - 3900), self.NOW)
-        self.assertIn("🔋 Ви на резерві з", line)
+        self.assertIn("🔋 Вдома резерв з", line)
         self.assertIn("1 год 5 хв", line)
 
 
 class ConstantsTest(unittest.TestCase):
     def test_tolerances(self):
         self.assertGreater(reserve.BOOT_TOLERANCE, reserve.SAME_BOOT_TOLERANCE)
+
+    def test_confirm_times(self):
+        self.assertEqual(START_CONFIRM, 90)
+        self.assertEqual(OFFLINE_CONFIRM, 90)
 
 
 if __name__ == "__main__":

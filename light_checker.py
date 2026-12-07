@@ -222,6 +222,15 @@ class LightChecker:
         self._lock = threading.Lock()
         self._last: Reading | None = None
         self._uptime_logged = False
+        self._logged_states: dict[str, tuple] = {}
+
+    def _log_on_change(self, key: str, state: tuple, level: int, message: str, *args) -> None:
+        """Пише в лог лише тоді, коли стан змінився: перевірки йдуть часто, і без цього
+        лог заповнювався б однаковими рядками."""
+        if self._logged_states.get(key) == state:
+            return
+        self._logged_states[key] = state
+        logger.log(level, message, *args)
 
     def fetch_all_status(self, attempts: int = 3, timeout: float = 10) -> dict:
         """Запит /device/all_status з повторами. Кидає ShellyApiError."""
@@ -267,11 +276,15 @@ class LightChecker:
         reading = parse_device(device, now)
 
         if device is None:
-            logger.info("Пристрою %s немає у відповіді Shelly Cloud — вважаю його офлайн",
-                        self.target_mac or "(перший)")
+            self._log_on_change("device", ("missing",), logging.INFO,
+                                "Пристрою %s немає у відповіді Shelly Cloud — вважаю його офлайн",
+                                self.target_mac or "(перший)")
         elif reading.online is False:
-            logger.info("Shelly Cloud повідомляє, що пристрій офлайн")
+            self._log_on_change("device", ("offline",), logging.INFO,
+                                "Shelly Cloud повідомляє, що пристрій офлайн")
         else:
+            # Наступне зникнення пристрою — нова подія: результат перевірки роутера знову в лог
+            self._logged_states.pop("router", None)
             if not self._uptime_logged:
                 self._uptime_logged = True
                 if reading.boot_time is None:
@@ -282,14 +295,17 @@ class LightChecker:
                                 datetime.fromtimestamp(reading.boot_time, timezone.utc)
                                 .strftime("%Y-%m-%d %H:%M"))
             if reading.voltage is None:
-                logger.warning("Пристрій онлайн, але не передав напругу")
+                self._log_on_change("device", ("no_voltage",), logging.WARNING,
+                                    "Пристрій онлайн, але не передав напругу")
             else:
-                logger.info("Напруга %.1f В — світло %s", reading.voltage,
-                            "Є" if reading.has_light else "НЕМАЄ")
+                self._log_on_change("device", ("online", reading.has_light), logging.INFO,
+                                    "Напруга %.1f В — світло %s", reading.voltage,
+                                    "Є" if reading.has_light else "НЕМАЄ")
 
         if self.plug_mac:
             plug = parse_device(find_device(devices, self.plug_mac), now)
-            logger.info("Розетка після перемикача: %s", _describe_plug(plug))
+            self._log_on_change("plug", (plug.online, plug.has_light, plug.output), logging.INFO,
+                                "Розетка після перемикача: %s", _describe_plug(plug))
             reading = replace(reading, plug=plug)
         return reading
 
@@ -355,7 +371,8 @@ class LightChecker:
         """Shelly офлайн: розрізнити відключення світла й зникнення інтернету в будинку."""
         result, online = self.check_router(max_age=ROUTER_CACHE_SECONDS)
         if online:
-            logger.info("Shelly офлайн, а роутер відповідає (%s) — світла немає", result)
+            self._log_on_change("router", ("online",), logging.INFO,
+                                "Shelly офлайн, а роутер відповідає (%s) — світла немає", result)
             return replace(reading, internet=True)
         if not self.router_trusted:
             if not self._untrusted_logged:
@@ -363,7 +380,9 @@ class LightChecker:
                 logger.warning("Роутер жодного разу не відповідав від запуску — його мовчанню "
                                "не довіряю, працюю як без ROUTER_HOST")
             return reading
-        logger.warning("Shelly офлайн і роутер не відповідає (%s) — немає інтернету в будинку", result)
+        self._log_on_change("router", ("silent",), logging.WARNING,
+                            "Shelly офлайн і роутер не відповідає (%s) — немає інтернету в будинку",
+                            result)
         return replace(reading, has_light=None, internet=False, error="Немає інтернету в будинку")
 
 
@@ -564,10 +583,18 @@ def format_time(timestamp: int, now: int) -> str:
     return f"{format_moment(timestamp, now)} ({format_ago(now - timestamp)})"
 
 
-def format_status_message(reading: Reading, tracker: StateTracker, now: int) -> str:
-    """Відповідь на кнопку «Перевірити». Стан не змінює."""
+def format_status_message(reading: Reading, tracker: StateTracker, now: int,
+                          detailed: bool = False) -> str:
+    """Відповідь на кнопку «Перевірити». Стан не змінює.
+
+    detailed=False — для звичайних користувачів: лише світло, напруга й тривалість,
+    без подробиць про датчик та інтернет у будинку. detailed=True — для
+    спеціальних користувачів, з поясненнями.
+    """
     if not reading.known:
-        if reading.internet is False:
+        if not detailed:
+            lines = ["⚠️ Зараз не вдається перевірити світло. Спробуйте пізніше."]
+        elif reading.internet is False:
             lines = ["⚠️ У будинку зараз немає інтернету, тому стан світла невідомий."]
         else:
             lines = ["⚠️ Не вдалося отримати дані від датчика світла. Спробуйте пізніше."]
@@ -585,6 +612,11 @@ def format_status_message(reading: Reading, tracker: StateTracker, now: int) -> 
         lines = ["✅ СВІТЛО Є", "", f"🔌 Напруга: {voltage}", f"〰️  Частота: {frequency}"]
         if confirmed:
             lines.append(f"⏱️ Світло є вже: {format_duration(now - tracker.since)}")
+    elif reading.online is False and not detailed:
+        # Звичайним користувачам — без пояснень, чому пристрій не на зв'язку
+        lines = ["❌ СВІТЛА НЕМАЄ" if reading.internet else "❌ СВІТЛА НЕМАЄ (ймовірно)", ""]
+        if confirmed:
+            lines.append(f"⏱️ Час відключення: {format_duration(now - tracker.since)}")
     elif reading.online is False and reading.internet:
         lines = ["❌ СВІТЛА НЕМАЄ", "",
                  "📡 Пристрій не на зв'язку, а інтернет у будинку працює — отже світла немає."]
@@ -603,16 +635,25 @@ def format_status_message(reading: Reading, tracker: StateTracker, now: int) -> 
         if reading.voltage is not None:
             lines.append(f"🔌 Напруга: {voltage}")
 
-    lines.append(f"🕒 Дані: {format_time(reading.device_time or reading.fetched_at, now)}")
+    if detailed:
+        lines.append(f"🕒 Дані: {format_time(reading.device_time or reading.fetched_at, now)}")
+    else:
+        lines.append(f"🕒 Перевірено: {format_time(reading.fetched_at, now)}")
     return "\n".join(lines)
 
 
-def format_alert(change: StateChange) -> str:
-    """Текст сповіщення для підписників."""
+def format_alert(change: StateChange, detailed: bool = False) -> str:
+    """Текст сповіщення для підписників.
+
+    detailed=False — для звичайних користувачів, без згадок про інтернет у будинку;
+    detailed=True — для спеціальних користувачів, з поясненнями.
+    """
     if change.kind == LOST:
         return "🔴 СВІТЛО ПРОПАЛО!"
 
     if change.kind == INTERNET:
+        if not detailed:
+            return "ℹ️ Світло не зникало.\nПопереднє сповіщення про відключення було помилковим."
         message = "ℹ️ Світло не зникало — у будинку пропадав інтернет"
         if change.previous_duration is not None:
             message += f" ({format_duration(change.previous_duration)})"
@@ -622,6 +663,7 @@ def format_alert(change: StateChange) -> str:
     if change.previous_duration is not None:
         message += f"\n\n⏱️ Час відключення: {format_duration(change.previous_duration)}"
     if change.returned_at is not None and change.noticed_at - change.returned_at > LATE_RETURN_NOTE:
-        message += (f"\n💡 Світло з'явилося {format_moment(change.returned_at, change.noticed_at)}, "
-                    "інтернет у будинку — пізніше.")
+        moment = format_moment(change.returned_at, change.noticed_at)
+        message += (f"\n💡 Світло з'явилося {moment}, інтернет у будинку — пізніше." if detailed
+                    else f"\n💡 Світло з'явилося {moment}.")
     return message

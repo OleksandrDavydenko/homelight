@@ -45,15 +45,15 @@ def parse_chat_ids(value: str | None) -> tuple[list[int], list[str]]:
     return ids, invalid
 
 
-# Додаткові Telegram ID (через кому), які отримують лише повідомлення про
-# відсутність інтернету вдома. Власник (ADMIN_CHAT_ID) отримує їх і так.
+# Додаткові спеціальні користувачі (Telegram ID через кому): отримують службові
+# повідомлення (інтернет удома, резерв). Власник (ADMIN_CHAT_ID) отримує їх і так.
 INTERNET_ALERT_CHAT_IDS, _INVALID_INTERNET_ALERT_IDS = parse_chat_ids(
     os.getenv("INTERNET_ALERT_CHAT_IDS")
 )
 
 
 def internet_alert_chat_ids() -> list[int]:
-    """Хто отримує повідомлення про інтернет: власник і спеціальні користувачі, без дублікатів."""
+    """Власник і спеціальні користувачі зі змінної Heroku (службові повідомлення), без дублікатів."""
     ids = ([ADMIN_CHAT_ID] if ADMIN_CHAT_ID else []) + INTERNET_ALERT_CHAT_IDS
     return list(dict.fromkeys(ids))
 

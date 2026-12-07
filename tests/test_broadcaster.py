@@ -60,6 +60,19 @@ class NotifyTest(unittest.IsolatedAsyncioTestCase):
             sent = await broadcaster.notify_subscribers(bot, "msg")
         self.assertEqual(sent, 1)
 
+    async def test_special_users_get_detailed_text(self):
+        bot = FakeBot()
+        with mock.patch.object(broadcaster.db, "get_all_subscribed_users", return_value=[1, 2, 3]):
+            sent = await broadcaster.notify_subscribers(bot, "simple", "detailed", special_ids=[2, 99])
+        self.assertEqual(sent, 3)
+        self.assertEqual(bot.sent, [(1, "simple"), (2, "detailed"), (3, "simple")])
+
+    async def test_without_detailed_text_everyone_gets_the_same(self):
+        bot = FakeBot()
+        with mock.patch.object(broadcaster.db, "get_all_subscribed_users", return_value=[1, 2]):
+            await broadcaster.notify_subscribers(bot, "msg", special_ids=[2])
+        self.assertEqual(bot.sent, [(1, "msg"), (2, "msg")])
+
     async def test_other_errors_do_not_stop_broadcast(self):
         bot = FakeBot({1: [BadRequest("Chat not found")]})
         with mock.patch.object(broadcaster.db, "get_all_subscribed_users", return_value=[1, 2]), \
@@ -110,6 +123,23 @@ class RunCheckTest(unittest.IsolatedAsyncioTestCase):
         self.save.assert_not_called()
         self.assertTrue(tracker.has_light)
 
+    async def test_internet_alert_detailed_only_for_special_users(self):
+        self.users.return_value = [42, ADMIN]
+        bot = FakeBot()
+        # Офлайн-відключення: пристрій не перезавантажувався — пропадав інтернет
+        tracker = StateTracker(False, 1000, offline=True, light_since=0)
+        back = Reading(has_light=True, fetched_at=0, online=True, boot_time=-5000)
+        checker = PlugChecker(back, back)
+        internet = broadcaster.InternetWatch([ADMIN])
+        with mock.patch.object(broadcaster.config, "ADMIN_CHAT_ID", ADMIN), \
+                mock.patch.object(broadcaster.db, "filter_subscribed", ALL_SUBSCRIBED):
+            await broadcaster.run_check(bot, checker, tracker, internet_watch=internet)
+            await broadcaster.run_check(bot, checker, tracker, internet_watch=internet)
+        texts = dict(bot.sent)
+        self.assertNotIn("інтернет", texts[42])
+        self.assertTrue(texts[42].startswith("ℹ️ Світло не зникало."))
+        self.assertIn("у будинку пропадав інтернет", texts[ADMIN])
+
     async def test_alert_is_sent_even_if_saving_fails(self):
         self.save.side_effect = RuntimeError("db down")
         bot, tracker = FakeBot(), StateTracker(False, 1000)
@@ -159,6 +189,7 @@ class AdminWatchTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bot.sent, [])
 
 
+@mock.patch.object(broadcaster.db, "get_setting", NOT_TEST_MODE)
 @mock.patch.object(broadcaster.db, "filter_subscribed", ALL_SUBSCRIBED)
 class InternetWatchTest(unittest.IsolatedAsyncioTestCase):
     async def feed(self, watch, bot, states, shelly_online=False, start=1000, step=60):
@@ -214,6 +245,15 @@ class InternetWatchTest(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(broadcaster.db, "filter_subscribed", side_effect=RuntimeError("db down")):
             await self.feed(watch, bot, [False] * 4)
         self.assertEqual([chat for chat, _ in bot.sent], [ADMIN, 888])
+
+    async def test_test_mode_only_owner(self):
+        bot = FakeBot()
+        watch = broadcaster.InternetWatch([ADMIN, 888])
+        with mock.patch.object(broadcaster.db, "get_setting", return_value="1"), \
+                mock.patch.object(broadcaster.config, "ADMIN_CHAT_ID", ADMIN):
+            await self.feed(watch, bot, [False] * 4)
+        self.assertEqual([chat for chat, _ in bot.sent], [ADMIN])
+        self.assertTrue(bot.sent[0][1].startswith(broadcaster.SPECIAL_TEST_MODE_PREFIX))
 
     async def test_unknown_is_ignored(self):
         bot, watch = FakeBot(), broadcaster.InternetWatch([ADMIN])
@@ -312,6 +352,12 @@ class TestModeTest(unittest.IsolatedAsyncioTestCase):
         self.users.assert_not_called()
         self.setting.assert_called_once_with("test_mode")
 
+    async def test_owner_gets_detailed_text_in_test_mode(self):
+        bot = FakeBot()
+        with mock.patch.object(broadcaster.config, "ADMIN_CHAT_ID", ADMIN):
+            await broadcaster.notify_subscribers(bot, "simple", "detailed", special_ids=[ADMIN])
+        self.assertEqual(bot.sent, [(ADMIN, broadcaster.TEST_MODE_PREFIX + "detailed")])
+
     async def test_nobody_gets_alerts_without_admin(self):
         bot = FakeBot()
         with mock.patch.object(broadcaster.config, "ADMIN_CHAT_ID", None):
@@ -335,34 +381,109 @@ class TestModeTest(unittest.IsolatedAsyncioTestCase):
 
 
 
+@mock.patch.object(broadcaster.config, "ADMIN_CHAT_ID", ADMIN)
+class NotifySpecialTest(unittest.IsolatedAsyncioTestCase):
+    async def test_only_subscribed_get_it(self):
+        bot = FakeBot()
+        with mock.patch.object(broadcaster.db, "get_setting", NOT_TEST_MODE), \
+                mock.patch.object(broadcaster.db, "filter_subscribed", return_value={888}):
+            sent = await broadcaster.notify_special(bot, [ADMIN, 888, 888], "text")
+        self.assertEqual((sent, bot.sent), (1, [(888, "text")]))
+
+    async def test_everyone_if_subscription_check_fails(self):
+        bot = FakeBot()
+        with mock.patch.object(broadcaster.db, "get_setting", NOT_TEST_MODE), \
+                mock.patch.object(broadcaster.db, "filter_subscribed", side_effect=RuntimeError("db down")):
+            await broadcaster.notify_special(bot, [ADMIN, 888], "text")
+        self.assertEqual([chat for chat, _ in bot.sent], [ADMIN, 888])
+
+    async def test_test_mode_only_owner_with_mark(self):
+        bot = FakeBot()
+        with mock.patch.object(broadcaster.db, "get_setting", return_value="1"), \
+                mock.patch.object(broadcaster.db, "filter_subscribed") as subscribed:
+            sent = await broadcaster.notify_special(bot, [ADMIN, 888], "text")
+        self.assertEqual(sent, 1)
+        self.assertEqual(bot.sent, [(ADMIN, broadcaster.SPECIAL_TEST_MODE_PREFIX + "text")])
+        subscribed.assert_not_called()
+
+    async def test_test_mode_without_owner_sends_nothing(self):
+        bot = FakeBot()
+        with mock.patch.object(broadcaster.db, "get_setting", return_value="1"), \
+                mock.patch.object(broadcaster.config, "ADMIN_CHAT_ID", None):
+            self.assertEqual(await broadcaster.notify_special(bot, [888], "text"), 0)
+        self.assertEqual(bot.sent, [])
+
+    async def test_test_mode_check_failure_means_normal_mode(self):
+        bot = FakeBot()
+        with mock.patch.object(broadcaster.db, "get_setting", side_effect=RuntimeError("db down")), \
+                mock.patch.object(broadcaster.db, "filter_subscribed", ALL_SUBSCRIBED):
+            await broadcaster.notify_special(bot, [ADMIN, 888], "text")
+        self.assertEqual([chat for chat, _ in bot.sent], [ADMIN, 888])
+
+    def test_special_recipients(self):
+        self.assertEqual(broadcaster.special_recipients(broadcaster.InternetWatch([ADMIN, 888])),
+                         [ADMIN, 888])
+        self.assertEqual(broadcaster.special_recipients(None), [ADMIN])
+        with mock.patch.object(broadcaster.config, "ADMIN_CHAT_ID", None):
+            self.assertEqual(broadcaster.special_recipients(None), [])
+
+
 T0 = 1_700_000_000
 
 
-def plug_on(boot):
+def plug_on(boot, output=False):
     return Reading(has_light=True, fetched_at=0, voltage=229.0, online=True, boot_time=boot,
-                   output=False)
+                   output=output)
 
 
+@mock.patch.object(broadcaster.db, "get_setting", NOT_TEST_MODE)
+@mock.patch.object(broadcaster.config, "ADMIN_CHAT_ID", ADMIN)
 class ReserveWatchTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        patcher = mock.patch.object(broadcaster.db, "set_setting")
-        self.set_setting = patcher.start()
-        self.addCleanup(patcher.stop)
+        patches = [mock.patch.object(broadcaster.db, "set_setting"),
+                   mock.patch.object(broadcaster.db, "filter_subscribed", return_value={ADMIN, 888})]
+        self.set_setting, self.subscribed = [p.start() for p in patches]
+        for p in patches:
+            self.addCleanup(p.stop)
 
-    async def test_only_owner_gets_reserve_messages_and_state_is_saved(self):
-        bot, watch = FakeBot(), broadcaster.ReserveWatch(ADMIN)
+    async def test_subscribed_special_users_get_reserve_messages_and_state_is_saved(self):
+        bot, watch = FakeBot(), broadcaster.ReserveWatch([ADMIN, 888, 999])
         city = StateTracker(False, T0)
         await watch.observe(bot, plug_on(T0 + 600), city, True, T0 + 800)
-        self.assertEqual(len(bot.sent), 1)
-        self.assertEqual(bot.sent[0][0], ADMIN)
-        self.assertTrue(bot.sent[0][1].startswith("🔋 Ви перейшли на резерв"))
+        self.assertEqual([chat for chat, _ in bot.sent], [ADMIN, 888])  # 999 не підписаний
+        self.assertTrue(bot.sent[0][1].startswith("🔋 Вдома увімкнено резерв"))
         key, value = self.set_setting.call_args.args
         self.assertEqual(key, broadcaster.RESERVE_STATE_KEY)
         self.assertTrue(broadcaster.json.loads(value)["on"])
 
+    async def test_boiler_warning_only_for_owner(self):
+        bot, watch = FakeBot(), broadcaster.ReserveWatch([ADMIN, 888])
+        city = StateTracker(False, T0)
+        await watch.observe(bot, plug_on(T0 + 600), city, True, T0 + 800)
+        bot.sent.clear()
+        await watch.observe(bot, plug_on(T0 + 600, output=True), city, True, T0 + 900)
+        self.assertEqual([chat for chat, _ in bot.sent], [ADMIN])
+        self.assertIn("Бойлер увімкнувся", bot.sent[0][1])
+
+    async def test_start_with_boiler_on_warns_only_owner(self):
+        bot, watch = FakeBot(), broadcaster.ReserveWatch([ADMIN, 888])
+        await watch.observe(bot, plug_on(T0 + 600, output=True), StateTracker(False, T0), True,
+                            T0 + 800)
+        self.assertEqual([chat for chat, _ in bot.sent], [ADMIN, 888, ADMIN])
+        self.assertTrue(all(text.startswith("🔋 Вдома увімкнено резерв") for _, text in bot.sent[:2]))
+        self.assertNotIn("Бойлер", bot.sent[1][1])
+        self.assertIn("Бойлер увімкнувся", bot.sent[2][1])
+
+    async def test_test_mode_only_owner(self):
+        bot, watch = FakeBot(), broadcaster.ReserveWatch([ADMIN, 888])
+        with mock.patch.object(broadcaster.db, "get_setting", return_value="1"):
+            await watch.observe(bot, plug_on(T0 + 600), StateTracker(False, T0), True, T0 + 800)
+        self.assertEqual([chat for chat, _ in bot.sent], [ADMIN])
+        self.assertTrue(bot.sent[0][1].startswith(broadcaster.SPECIAL_TEST_MODE_PREFIX))
+
     async def test_state_saved_only_when_changed(self):
         bot = FakeBot()
-        watch = broadcaster.ReserveWatch(ADMIN)
+        watch = broadcaster.ReserveWatch([ADMIN])
         city = StateTracker(True, T0)
         for now in (T0 + 100, T0 + 200):
             await watch.observe(bot, plug_on(T0 - 3600), city, True, now)
@@ -371,12 +492,12 @@ class ReserveWatchTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_saving_failure_does_not_stop_message(self):
         self.set_setting.side_effect = RuntimeError("db down")
-        bot, watch = FakeBot(), broadcaster.ReserveWatch(ADMIN)
+        bot, watch = FakeBot(), broadcaster.ReserveWatch([ADMIN])
         await watch.observe(bot, plug_on(T0 + 600), StateTracker(False, T0), True, T0 + 800)
         self.assertEqual(len(bot.sent), 1)
 
-    async def test_disabled_without_owner(self):
-        bot, watch = FakeBot(), broadcaster.ReserveWatch(None)
+    async def test_disabled_without_recipients(self):
+        bot, watch = FakeBot(), broadcaster.ReserveWatch([])
         await watch.observe(bot, plug_on(T0 + 600), StateTracker(False, T0), True, T0 + 800)
         self.assertEqual(bot.sent, [])
         self.assertFalse(watch.tracker.on)
@@ -398,6 +519,7 @@ class PlugChecker:
 
 @mock.patch.object(broadcaster, "SEND_DELAY", 0)
 @mock.patch.object(broadcaster.db, "get_setting", NOT_TEST_MODE)
+@mock.patch.object(broadcaster.db, "filter_subscribed", ALL_SUBSCRIBED)
 class RunCheckReserveTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         patches = [
@@ -416,21 +538,21 @@ class RunCheckReserveTest(unittest.IsolatedAsyncioTestCase):
                            plug=plug_on(T0 + 200))
         checker = PlugChecker(city_off, city_off)
         bot, tracker = FakeBot(), StateTracker(True, T0 - 3600)
-        watch = broadcaster.ReserveWatch(ADMIN)
+        watch = broadcaster.ReserveWatch([ADMIN])
         with mock.patch.object(broadcaster.time, "time", side_effect=[T0 + 300, T0 + 400]):
             await broadcaster.run_check(bot, checker, tracker, reserve_watch=watch)
             self.assertEqual(bot.sent, [])  # відключення ще не підтверджене
             await broadcaster.run_check(bot, checker, tracker, reserve_watch=watch)
         self.assertEqual([chat for chat, _ in bot.sent], [42, ADMIN])
         self.assertEqual(bot.sent[0][1], "🔴 СВІТЛО ПРОПАЛО!")
-        self.assertTrue(bot.sent[1][1].startswith("🔋 Ви перейшли на резерв"))
+        self.assertTrue(bot.sent[1][1].startswith("🔋 Вдома увімкнено резерв"))
 
     async def test_city_return_is_not_reserve(self):
         # Місто повернулося: модуль на зв'язку, бот ще підтверджує — резерву немає
         city_back = Reading(has_light=True, fetched_at=0, online=True, voltage=230,
                             plug=plug_on(T0 - 400))
         bot, tracker = FakeBot(), StateTracker(False, T0 - 3600)
-        watch = broadcaster.ReserveWatch(ADMIN)
+        watch = broadcaster.ReserveWatch([ADMIN])
         with mock.patch.object(broadcaster.time, "time", side_effect=[T0, T0 + 20]):
             await broadcaster.run_check(bot, PlugChecker(city_back, city_back), tracker,
                                         reserve_watch=watch)
