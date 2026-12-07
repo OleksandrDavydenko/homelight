@@ -5,6 +5,8 @@ from telegram.error import BadRequest, Forbidden, RetryAfter
 
 import broadcaster
 from light_checker import Reading, StateTracker
+from tests import test_schedule
+from tests.test_schedule import DAY1, DAY2, TODAY, at
 
 
 NOT_TEST_MODE = mock.Mock(return_value=None)  # тестовий режим вимкнено
@@ -40,11 +42,11 @@ class NotifyTest(unittest.IsolatedAsyncioTestCase):
     async def test_blocked_user_is_unsubscribed(self):
         bot = FakeBot({2: [Forbidden("bot was blocked by the user")]})
         with mock.patch.object(broadcaster.db, "get_all_subscribed_users", return_value=[1, 2, 3]), \
-                mock.patch.object(broadcaster.db, "update_subscription") as update:
+                mock.patch.object(broadcaster.db, "unsubscribe_all") as unsubscribe_all:
             sent = await broadcaster.notify_subscribers(bot, "msg")
         self.assertEqual(sent, 2)
         self.assertEqual([uid for uid, _ in bot.sent], [1, 3])
-        update.assert_called_once_with(2, False)
+        unsubscribe_all.assert_called_once_with(2)
 
     async def test_alerts_carry_subscriber_keyboard(self):
         bot = FakeBot()
@@ -568,6 +570,129 @@ class RunCheckReserveTest(unittest.IsolatedAsyncioTestCase):
                                             reserve_watch=watch)
         self.assertEqual(delay, broadcaster.POLL_INTERVAL)
         self.assertIs(watch.observe.call_args.args[1], reading.plug)
+
+
+
+class ScheduleWatchTest(unittest.IsolatedAsyncioTestCase):
+    """Графік відключень: зміни, нагадування, здоров'я джерела. БД — словник у пам'яті."""
+
+    def setUp(self):
+        self.settings = {}
+        self.subscribers = {broadcaster.db.SCHEDULE_REMIND: [10, 11],
+                            broadcaster.db.SCHEDULE_UPDATES: [20]}
+        self.data = test_schedule.payload()
+        self.fetch_error = None
+        patches = [
+            mock.patch.object(broadcaster, "SEND_DELAY", 0),
+            mock.patch.object(broadcaster.db, "get_setting", side_effect=self.settings.get),
+            mock.patch.object(broadcaster.db, "set_setting", side_effect=self.settings.__setitem__),
+            mock.patch.object(broadcaster.db, "get_schedule_subscribers",
+                              side_effect=lambda kind: self.subscribers[kind]),
+            mock.patch.object(broadcaster.config, "ADMIN_CHAT_ID", 777),
+            mock.patch.object(broadcaster, "light_tz", return_value=test_schedule.TZ),
+            mock.patch.object(broadcaster.outage_schedule, "_tz", return_value=test_schedule.TZ),
+        ]
+        for patcher in patches:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.bot = FakeBot()
+
+    def fetch(self, url):
+        if self.fetch_error:
+            raise self.fetch_error
+        return self.data
+
+    def watch(self):
+        return broadcaster.ScheduleWatch("https://example/schedule.json", "2.1", 30, fetch=self.fetch)
+
+    def sent_to(self, *ids):
+        return [text for chat_id, text in self.bot.sent if chat_id in ids]
+
+    async def test_first_run_is_silent_then_changes_are_sent(self):
+        watch = self.watch()
+        await watch.tick(self.bot, at(DAY1, 8))
+        self.assertEqual(self.bot.sent, [])
+        self.assertIn(broadcaster.SCHEDULE_STATE_KEY, self.settings)
+
+        self.data = test_schedule.payload(days={DAY1: TODAY, DAY2: test_schedule.ALL_YES})
+        await watch.tick(self.bot, at(DAY1, 8, 1))  # графік ще не перезапитано
+        self.assertEqual(self.bot.sent, [])
+        await watch.tick(self.bot, at(DAY1, 8, 5))
+        self.assertEqual([chat_id for chat_id, _ in self.bot.sent], [20])
+        self.assertTrue(self.bot.sent[0][1].startswith("🔄 Змінено графік на завтра, вт 8 грудня"))
+
+        # Перезапуск бота: про ту саму зміну не повідомляє вдруге
+        self.bot = FakeBot()
+        await self.watch().tick(self.bot, at(DAY1, 8, 10))
+        self.assertEqual(self.bot.sent, [])
+
+    async def test_tomorrow_published(self):
+        self.data = test_schedule.payload(days={DAY1: TODAY})
+        watch = self.watch()
+        await watch.tick(self.bot, at(DAY1, 8))
+        self.data = test_schedule.payload()
+        await watch.tick(self.bot, at(DAY1, 20))
+        self.assertEqual(len(self.sent_to(20)), 1)
+        self.assertTrue(self.sent_to(20)[0].startswith("📅 Опубліковано графік на завтра"))
+        self.assertEqual(self.sent_to(10, 11), [])
+
+    async def test_reminder_once_and_not_after_restart(self):
+        watch = self.watch()
+        await watch.tick(self.bot, at(DAY1, 9, 30))
+        reminders = self.sent_to(10, 11)
+        self.assertEqual(len(reminders), 2)
+        self.assertEqual(reminders[0], "⏰ Через 30 хв відключення світла за графіком\n🔴 10:00–16:00")
+        self.assertEqual(self.sent_to(20), [])
+
+        await watch.tick(self.bot, at(DAY1, 9, 31))
+        await self.watch().tick(self.bot, at(DAY1, 9, 35))  # перезапуск
+        self.assertEqual(len(self.sent_to(10, 11)), 2)
+
+    async def test_test_mode_sends_only_to_owner(self):
+        self.settings[broadcaster.TEST_MODE_KEY] = "1"
+        await self.watch().tick(self.bot, at(DAY1, 9, 30))
+        self.assertEqual([chat_id for chat_id, _ in self.bot.sent], [777])
+        self.assertTrue(self.bot.sent[0][1].startswith(broadcaster.TEST_MODE_PREFIX + "⏰"))
+
+    async def test_source_problem_alerts_owner_once_and_recovery(self):
+        self.fetch_error = broadcaster.outage_schedule.ScheduleError("HTTP 503")
+        watch = self.watch()
+        start = at(DAY1, 8)
+        for minutes in range(0, 70, 5):
+            await watch.tick(self.bot, start + minutes * 60)
+        owner = self.sent_to(777)
+        self.assertEqual(len(owner), 1)
+        self.assertTrue(owner[0].startswith("🟠 Графік відключень не оновлюється з сьогодні о 08:00"))
+        self.assertNotIn("503", owner[0])  # подробиці — лише в лог
+
+        self.fetch_error = None
+        await watch.tick(self.bot, start + 75 * 60)
+        await watch.tick(self.bot, start + 80 * 60)
+        self.assertEqual(self.sent_to(777)[1:], ["🟢 Графік відключень знову оновлюється."])
+
+    async def test_stale_source_alerts_owner(self):
+        self.data = test_schedule.payload(lastUpdated="2026-12-05T10:00:00Z")
+        await self.watch().tick(self.bot, at(DAY1, 8))
+        self.assertTrue(self.sent_to(777)[0].startswith("🟠 Графік відключень не оновлюється з 05.12"))
+
+    async def test_get_uses_cached_schedule(self):
+        calls = []
+
+        def fetch(url):
+            calls.append(url)
+            return self.data
+        watch = broadcaster.ScheduleWatch("u", "2.1", fetch=fetch)
+        first = await watch.get()
+        self.assertIs(await watch.get(), first)
+        self.assertEqual(len(calls), 1)
+        await watch.get(max_age=0)
+        self.assertEqual(len(calls), 2)
+
+    async def test_failed_fetch_keeps_last_schedule(self):
+        watch = self.watch()
+        good = await watch.get()
+        self.fetch_error = broadcaster.outage_schedule.ScheduleError("HTTP 503")
+        self.assertIs(await watch.get(max_age=0), good)
 
 
 if __name__ == "__main__":

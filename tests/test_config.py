@@ -60,3 +60,32 @@ class ValidateTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ScheduleConfigTest(unittest.TestCase):
+    def test_normalize_group(self):
+        self.assertEqual(config.normalize_group("2.1"), "2.1")
+        self.assertEqual(config.normalize_group(" gpv2.1 "), "2.1")
+        self.assertIsNone(config.normalize_group(""))
+        self.assertIsNone(config.normalize_group(None))
+
+    def validate(self, **settings):
+        with mock.patch.object(config, "_REQUIRED", {"BOT_TOKEN": "x"}), \
+                mock.patch.object(config, "_INVALID_INTERNET_ALERT_IDS", []), \
+                mock.patch.multiple(config, **settings):
+            config.validate()
+
+    def test_valid_and_disabled(self):
+        self.validate(SCHEDULE_GROUP="2.1", SCHEDULE_REMIND_MINUTES=30)
+        self.validate(SCHEDULE_GROUP=None, SCHEDULE_URL="")
+
+    def test_invalid_values_stop_start(self):
+        cases = [
+            ({"SCHEDULE_GROUP": "друга"}, "SCHEDULE_GROUP"),
+            ({"SCHEDULE_GROUP": "2.1", "SCHEDULE_URL": ""}, "SCHEDULE_URL"),
+            ({"SCHEDULE_REMIND_MINUTES": 0}, "SCHEDULE_REMIND_MINUTES"),
+        ]
+        for settings, name in cases:
+            with self.subTest(name), self.assertRaises(SystemExit) as error:
+                self.validate(**settings)
+            self.assertIn(name, str(error.exception))

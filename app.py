@@ -29,7 +29,15 @@ import admins
 import broadcaster
 import config
 import db
-from keyboard import BTN_CHECK, BTN_INFO, BTN_SUBSCRIBE, BTN_UNSUBSCRIBE, build_keyboard
+import outage_schedule
+from keyboard import (
+    BTN_CHECK,
+    BTN_INFO,
+    BTN_SCHEDULE,
+    BTN_SUBSCRIBE,
+    BTN_UNSUBSCRIBE,
+    build_keyboard,
+)
 from light_checker import (
     ROUTER_OPEN,
     ROUTER_REFUSED,
@@ -51,11 +59,12 @@ CHECK_TIMEOUT = 8
 
 ABOUT = "Я бот для перевірки наявності електроенергії в будинку на Полтавській 64."
 
-# Які оновлення отримувати від Telegram (CALLBACK_QUERY — натискання кнопок під /special)
+# Які оновлення отримувати від Telegram (CALLBACK_QUERY — натискання кнопок під /special і графіком)
 ALLOWED_UPDATES = [Update.MESSAGE, Update.MY_CHAT_MEMBER, Update.CALLBACK_QUERY]
 
 DEFAULT_COMMANDS = [
     BotCommand("check", "Перевірити наявність світла"),
+    *([BotCommand("schedule", "Графік відключень")] if config.SCHEDULE_GROUP else []),
     BotCommand("help", "Показати довідку"),
 ]
 
@@ -127,8 +136,8 @@ async def _change_subscription(update: Update, context: ContextTypes.DEFAULT_TYP
     if user is None or message is None:
         return
     await asyncio.to_thread(db.set_subscription, user.id, user.first_name or "", subscribe)
-    text = ("✅ Ви підписалися на отримання оновлень." if subscribe
-            else "❌ Ви відписалися від отримання оновлень.")
+    text = ("✅ Ви підписалися на сповіщення про те, що світло зникло чи з'явилося." if subscribe
+            else "❌ Ви відписалися від сповіщень про світло.")
     await message.reply_text(text, reply_markup=build_keyboard(subscribe))
     await update_chat_commands(context.bot, user.id, subscribe)
 
@@ -174,7 +183,8 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         "/check - Перевірити наявність світла\n"
         "/subscribe - Підписатись на сповіщення\n"
         "/unsubscribe - Відписатись від сповіщень\n"
-        "/help - Показати це повідомлення\n\n"
+        + ("/schedule - Графік відключень і нагадування\n" if config.SCHEDULE_GROUP else "")
+        + "/help - Показати це повідомлення\n\n"
         f"Ви також можете натиснути кнопку '{BTN_CHECK}' у клавіатурі.",
         reply_markup=await keyboard_for(user.id),
     )
@@ -188,8 +198,11 @@ async def info(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         f"{ABOUT}\n\n"
         f"- Натисніть '{BTN_CHECK}' для миттєвої перевірки.\n"
         f"- Натисніть '{BTN_SUBSCRIBE}', щоб отримувати повідомлення, коли світло зникає "
-        f"або з'являється, або '{BTN_UNSUBSCRIBE}', щоб вимкнути сповіщення.\n\n"
-        "Якщо потрібна допомога — напишіть /help",
+        f"або з'являється, або '{BTN_UNSUBSCRIBE}', щоб вимкнути сповіщення.\n"
+        + (f"- Натисніть '{BTN_SCHEDULE}', щоб побачити графік на сьогодні й завтра та "
+           "підписатися на нагадування перед відключеннями чи на зміни графіка.\n"
+           if config.SCHEDULE_GROUP else "")
+        + "\nЯкщо потрібна допомога — напишіть /help",
         reply_markup=await keyboard_for(user.id),
     )
 
@@ -502,6 +515,96 @@ async def admins_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             raise
 
 
+# ---------- 📅 Графік відключень (для всіх) ----------
+
+SCHEDULE_REFRESH_SECONDS = 60  # «🔄 Оновити» не частіше за раз на хвилину
+SCHEDULE_UNAVAILABLE = ("⚠️ Зараз не вдається отримати графік відключень. "
+                        "Спробуйте пізніше — підписки при цьому працюють.")
+
+
+def schedule_hint() -> str:
+    return ("Підписки — кнопками нижче (натисніть, щоб увімкнути чи вимкнути):\n"
+            f"⏰ нагадаю за {config.SCHEDULE_REMIND_MINUTES} хв до кожного відключення\n"
+            "📅 повідомлю, коли з'явиться графік на завтра або зміниться поточний")
+
+
+def schedule_markup(remind: bool, updates: bool) -> InlineKeyboardMarkup:
+    def mark(enabled: bool) -> str:
+        return "✅" if enabled else "❌"
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton(f"⏰ Нагадування перед відключенням: {mark(remind)}",
+                              callback_data="sch:remind")],
+        [InlineKeyboardButton(f"📅 Новий і змінений графік: {mark(updates)}",
+                              callback_data="sch:updates")],
+        [InlineKeyboardButton("🔄 Оновити", callback_data="sch:refresh")],
+    ])
+
+
+async def schedule_view(watch: "broadcaster.ScheduleWatch", user_id: int,
+                        max_age: float = broadcaster.SCHEDULE_FETCH_INTERVAL
+                        ) -> tuple[str, InlineKeyboardMarkup]:
+    schedule = await watch.get(max_age=max_age)
+    remind, updates = await asyncio.to_thread(db.get_schedule_subscriptions, user_id)
+    if schedule is None:
+        text = SCHEDULE_UNAVAILABLE
+    else:
+        text = outage_schedule.format_view(schedule, time.time())
+    return f"{text}\n\n{schedule_hint()}", schedule_markup(remind, updates)
+
+
+async def schedule_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Кнопка «📅 Графік відключень» і /schedule: графік і підписки на нього."""
+    user, message = update.effective_user, update.effective_message
+    if user is None or message is None:
+        return
+    watch = context.bot_data.get("schedule_watch")
+    if watch is None:
+        await message.reply_text("Графік відключень зараз недоступний.",
+                                 reply_markup=await keyboard_for(user.id))
+        return
+    text, markup = await schedule_view(watch, user.id)
+    await message.reply_text(text, reply_markup=markup)
+
+
+SCHEDULE_POPUPS = {
+    (db.SCHEDULE_REMIND, True): "✅ Нагадуватиму за {minutes} хв до кожного відключення",
+    (db.SCHEDULE_REMIND, False): "Нагадування вимкнено",
+    (db.SCHEDULE_UPDATES, True): "✅ Повідомлятиму про новий і змінений графік",
+    (db.SCHEDULE_UPDATES, False): "Повідомлення про графік вимкнено",
+}
+
+
+async def schedule_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Кнопки під графіком: увімкнути чи вимкнути підписку, оновити."""
+    query = update.callback_query
+    if query is None:
+        return
+    watch = context.bot_data.get("schedule_watch")
+    if watch is None:
+        await query.answer("Графік відключень зараз недоступний")
+        return
+    user_id = query.from_user.id
+    action = (query.data or "").partition(":")[2]
+    popup = None
+    max_age = broadcaster.SCHEDULE_FETCH_INTERVAL
+    if action in (db.SCHEDULE_REMIND, db.SCHEDULE_UPDATES):
+        remind, updates = await asyncio.to_thread(db.get_schedule_subscriptions, user_id)
+        enabled = not (remind if action == db.SCHEDULE_REMIND else updates)
+        await asyncio.to_thread(db.set_schedule_subscription, user_id,
+                                query.from_user.first_name or "", action, enabled)
+        popup = SCHEDULE_POPUPS[(action, enabled)].format(minutes=config.SCHEDULE_REMIND_MINUTES)
+    elif action == "refresh":
+        max_age = SCHEDULE_REFRESH_SECONDS
+
+    text, markup = await schedule_view(watch, user_id, max_age=max_age)
+    await query.answer(popup)
+    try:
+        await query.edit_message_text(text, reply_markup=markup)
+    except BadRequest as e:
+        if "not modified" not in str(e).lower():
+            raise
+
+
 async def on_my_chat_member(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Користувач заблокував бота — відписуємо, щоб не слати йому сповіщення."""
     change = update.my_chat_member
@@ -509,7 +612,7 @@ async def on_my_chat_member(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         return
     if change.new_chat_member.status in (ChatMemberStatus.BANNED, ChatMemberStatus.LEFT):
         logger.info("Користувач %s заблокував бота — відписую", change.chat.id)
-        await asyncio.to_thread(db.update_subscription, change.chat.id, False)
+        await asyncio.to_thread(db.unsubscribe_all, change.chat.id)
 
 
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -546,6 +649,14 @@ async def post_init(app: Application) -> None:
                                  reserve_watch),
         name="light-monitor",
     )
+    if config.SCHEDULE_GROUP:
+        schedule_watch = broadcaster.ScheduleWatch(config.SCHEDULE_URL, config.SCHEDULE_GROUP,
+                                                   config.SCHEDULE_REMIND_MINUTES)
+        app.bot_data["schedule_watch"] = schedule_watch
+        app.bot_data["schedule_task"] = asyncio.create_task(
+            broadcaster.schedule_loop(app.bot, schedule_watch), name="schedule-monitor")
+    else:
+        logger.info("SCHEDULE_GROUP не задано — розділ «Графік відключень» вимкнено")
 
     if not config.ADMIN_CHAT_ID:
         logger.info("ADMIN_CHAT_ID не задано — службові сповіщення власнику вимкнені")
@@ -614,11 +725,12 @@ async def log_router_check(checker: LightChecker) -> None:
 
 
 async def post_stop(app: Application) -> None:
-    task = app.bot_data.pop("monitor_task", None)
-    if task is not None:
-        task.cancel()
-        with contextlib.suppress(asyncio.CancelledError, Exception):
-            await task
+    for key in ("monitor_task", "schedule_task"):
+        task = app.bot_data.pop(key, None)
+        if task is not None:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
 
 
 def register_handlers(app: Application) -> None:
@@ -644,6 +756,10 @@ def register_handlers(app: Application) -> None:
     app.add_handler(MessageHandler(filters.Text([BTN_UNSUBSCRIBE]), unsubscribe))
     app.add_handler(MessageHandler(filters.Text([BTN_CHECK]), check))
     app.add_handler(MessageHandler(filters.Text([BTN_INFO]), info))
+    if config.SCHEDULE_GROUP:
+        app.add_handler(CommandHandler("schedule", schedule_command))
+        app.add_handler(MessageHandler(filters.Text([BTN_SCHEDULE]), schedule_command))
+        app.add_handler(CallbackQueryHandler(schedule_callback, pattern=r"^sch:"))
 
     app.add_handler(ChatMemberHandler(on_my_chat_member, ChatMemberHandler.MY_CHAT_MEMBER))
 
