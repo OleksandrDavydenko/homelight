@@ -76,36 +76,70 @@ class HandlersTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("СВІТЛО Є", update.effective_message.reply_text.call_args.args[0])
         self.assertEqual((tracker.has_light, tracker.since), (False, 0))
 
-    async def test_check_shows_reserve_only_to_owner(self):
+    async def test_check_shows_reserve_only_to_special_users(self):
         now = 1_700_000_000
         checker = mock.Mock()
         checker.get_reading.return_value = Reading(has_light=False, fetched_at=now, online=False,
                                                    internet=True)
-        watch = app.broadcaster.ReserveWatch(777, ReserveTracker(on=True, since=now - 3900))
-        for user_id, expected in ((777, True), (123, False)):
+        watch = app.broadcaster.ReserveWatch([777, 555], ReserveTracker(on=True, since=now - 3900))
+        internet_watch = app.broadcaster.InternetWatch([777, 555])
+        # 777 — власник, 555 — спеціальний користувач, 123 — звичайний
+        for user_id, expected in ((777, True), (555, True), (123, False)):
             update = make_update(user_id=user_id)
             context = make_context(checker=checker, tracker=StateTracker(False, now - 4000),
-                                   reserve_watch=watch)
+                                   reserve_watch=watch, internet_watch=internet_watch)
             with mock.patch.object(app.config, "ADMIN_CHAT_ID", 777), \
                     mock.patch.object(app.db, "get_user_subscription", return_value=True), \
                     mock.patch.object(app.time, "time", return_value=now):
                 await app.check(update, context)
             text = update.effective_message.reply_text.call_args.args[0]
             self.assertIn("СВІТЛА НЕМАЄ", text)
-            self.assertEqual("🔋 Ви на резерві з" in text, expected, text)
+            self.assertEqual("🔋 Вдома резерв з" in text, expected, text)
             if expected:
                 self.assertIn("1 год 5 хв", text)
+            else:
+                self.assertNotIn("резерв", text)
+
+    async def test_check_details_only_for_special_users(self):
+        now = 1_700_000_000
+        checker = mock.Mock()
+        checker.get_reading.return_value = Reading(has_light=False, fetched_at=now, online=False,
+                                                   internet=True)
+        internet_watch = app.broadcaster.InternetWatch([777, 555])
+        texts = {}
+        for user_id in (777, 555, 123):
+            update = make_update(user_id=user_id)
+            context = make_context(checker=checker, tracker=StateTracker(False, now - 600),
+                                   internet_watch=internet_watch)
+            with mock.patch.object(app.config, "ADMIN_CHAT_ID", 777), \
+                    mock.patch.object(app.db, "get_user_subscription", return_value=True), \
+                    mock.patch.object(app.time, "time", return_value=now):
+                await app.check(update, context)
+            texts[user_id] = update.effective_message.reply_text.call_args.args[0]
+        for user_id in (777, 555):
+            self.assertIn("інтернет", texts[user_id])
+        self.assertIn("❌ СВІТЛА НЕМАЄ", texts[123])
+        for word in ("інтернет", "Пристрій", "роутер", "датчик", "зв'язку"):
+            self.assertNotIn(word, texts[123])
 
     async def test_check_without_reserve_has_no_reserve_line(self):
         checker = mock.Mock()
         checker.get_reading.return_value = Reading(has_light=True, fetched_at=0, voltage=230)
-        watch = app.broadcaster.ReserveWatch(777, ReserveTracker())
+        watch = app.broadcaster.ReserveWatch([777], ReserveTracker())
         update = make_update(user_id=777)
         context = make_context(checker=checker, tracker=StateTracker(True, 0), reserve_watch=watch)
         with mock.patch.object(app.config, "ADMIN_CHAT_ID", 777), \
                 mock.patch.object(app.db, "get_user_subscription", return_value=True):
             await app.check(update, context)
         self.assertNotIn("резерв", update.effective_message.reply_text.call_args.args[0])
+
+    def test_is_special(self):
+        bot_data = {"internet_watch": app.broadcaster.InternetWatch([777, 555])}
+        with mock.patch.object(app.config, "ADMIN_CHAT_ID", 777):
+            self.assertTrue(app.is_special(777, {}))  # власник — завжди
+            self.assertTrue(app.is_special(555, bot_data))
+            self.assertFalse(app.is_special(123, bot_data))
+            self.assertFalse(app.is_special(555, {}))
 
     async def test_help_and_info_restore_keyboard(self):
         for handler in (app.help_command, app.info):
@@ -270,6 +304,7 @@ class TestmodeCommandTest(unittest.IsolatedAsyncioTestCase):
         texts, set_setting = await self.run_testmode(["on"])
         set_setting.assert_called_once_with("test_mode", "1")
         self.assertIn("отримуєте лише ви", texts[0])
+        self.assertIn("(світло, інтернет, резерв)", texts[0])
         texts, set_setting = await self.run_testmode(["OFF"])
         set_setting.assert_called_once_with("test_mode", "0")
         self.assertIn("знову отримують усі підписники", texts[0])
@@ -322,11 +357,12 @@ class AdminsCommandTest(unittest.IsolatedAsyncioTestCase):
     def count(self, exclude):
         return len(self.candidates(exclude))
 
-    async def press(self, data, user_id=777, watch=None):
+    async def press(self, data, user_id=777, watch=None, reserve_watch=None):
         query = SimpleNamespace(data=data, from_user=SimpleNamespace(id=user_id),
                                 answer=mock.AsyncMock(), edit_message_text=mock.AsyncMock())
+        bot_data = {"internet_watch": watch, "reserve_watch": reserve_watch}
         context = SimpleNamespace(bot=SimpleNamespace(send_message=mock.AsyncMock()),
-                                  bot_data={"internet_watch": watch} if watch else {})
+                                  bot_data={k: v for k, v in bot_data.items() if v is not None})
         await app.admins_callback(SimpleNamespace(callback_query=query), context)
         return query, context
 
@@ -338,7 +374,8 @@ class AdminsCommandTest(unittest.IsolatedAsyncioTestCase):
         update = make_update(user_id=777)
         await app.admins_command(update, make_context())
         call = update.effective_message.reply_text.call_args
-        self.assertEqual(call.args[0], "👥 Спеціальні користувачі\nОтримують повідомлення про зникнення й відновлення інтернету вдома:\n"
+        self.assertEqual(call.args[0], "👥 Спеціальні користувачі\nОтримують службові повідомлення (інтернет удома, резерв) "
+                                       "і бачать подробиці в «Перевірити»:\n"
                                        "• Ви (власник)\n"
                                        "• Олена · 111\n"
                                        "• Петро · 222 (задано в Heroku)")
@@ -350,12 +387,13 @@ class AdminsCommandTest(unittest.IsolatedAsyncioTestCase):
         update = make_update(user_id=777)
         await app.admins_command(update, make_context())
         self.assertEqual(update.effective_message.reply_text.call_args.args[0],
-                         "👥 Спеціальні користувачі\nОтримують повідомлення про зникнення й відновлення інтернету вдома:\n"
+                         "👥 Спеціальні користувачі\nОтримують службові повідомлення (інтернет удома, резерв) "
+                         "і бачать подробиці в «Перевірити»:\n"
                          "• Ви (власник) 🔕\n"
                          "• Олена · 111 🔕\n"
                          "• Петро · 222 (задано в Heroku)\n"
-                         "\n🔕 — не підписані на сповіщення про світло, тому повідомлень про "
-                         "інтернет не отримують.")
+                         "\n🔕 — не підписані на сповіщення про світло, тому службових "
+                         "повідомлень не отримують.")
 
     async def test_add_marks_unsubscribed(self):
         self.subscribed = {777, 111, 222}
@@ -414,18 +452,22 @@ class AdminsCommandTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_pick_adds_admin_and_updates_recipients_at_once(self):
         watch = app.broadcaster.InternetWatch([777, 222, 111])
-        query, context = await self.press("adm:pick:333", watch=watch)
+        reserve_watch = app.broadcaster.ReserveWatch([777, 222, 111], ReserveTracker())
+        query, context = await self.press("adm:pick:333", watch=watch, reserve_watch=reserve_watch)
         self.assertEqual(self.stored, "111,333")
         self.assertEqual(watch.chat_ids, [777, 222, 111, 333])
+        self.assertEqual(reserve_watch.chat_ids, [777, 222, 111, 333])
         context.bot.send_message.assert_awaited_once_with(chat_id=333, text=app.WELCOME_ADMIN)
-        query.answer.assert_awaited_once_with("✅ Іван @ivan_k · 333 тепер отримує повідомлення про інтернет")
+        query.answer.assert_awaited_once_with("✅ Іван @ivan_k · 333 тепер отримує службові повідомлення")
         self.assertIn("• Іван @ivan_k · 333", query.edit_message_text.call_args.args[0])
 
     async def test_delete(self):
         watch = app.broadcaster.InternetWatch([777, 222, 111])
-        query, _ = await self.press("adm:del:111", watch=watch)
+        reserve_watch = app.broadcaster.ReserveWatch([777, 222, 111], ReserveTracker())
+        query, _ = await self.press("adm:del:111", watch=watch, reserve_watch=reserve_watch)
         self.assertEqual(self.stored, "")
         self.assertEqual(watch.chat_ids, [777, 222])
+        self.assertEqual(reserve_watch.chat_ids, [777, 222])
         query.answer.assert_awaited_once_with("Видалено: Олена · 111")
         self.assertNotIn("Олена", query.edit_message_text.call_args.args[0])
 
@@ -583,7 +625,8 @@ class LifecycleTest(unittest.IsolatedAsyncioTestCase):
         captured = {}
 
         async def fake_monitor(bot, checker, tracker, admin_watch, internet_watch, reserve_watch):
-            captured.update(checker=checker, reserve_watch=reserve_watch)
+            captured.update(checker=checker, reserve_watch=reserve_watch,
+                            internet_watch=internet_watch)
             await asyncio.Event().wait()
 
         saved = '{"on": true, "since": 100, "plug_boot": 100, "last_seen": 200}'
@@ -606,28 +649,37 @@ class LifecycleTest(unittest.IsolatedAsyncioTestCase):
 
         watch = application.bot_data["reserve_watch"]
         self.assertIs(captured["reserve_watch"], watch)
-        self.assertEqual(watch.chat_id, 777)
+        self.assertEqual(watch.chat_ids, captured["internet_watch"].chat_ids)
+        self.assertIn(777, watch.chat_ids)
         self.assertTrue(watch.tracker.on)
         self.assertEqual(watch.tracker.since, 100)
         self.assertEqual(captured["checker"].plug_mac, "48f6eeb6ec00")
 
     async def test_reserve_watch_disabled(self):
         cases = [
-            ({"PLUG_MAC": None, "ADMIN_CHAT_ID": 777}, "без PLUG_MAC"),
-            ({"PLUG_MAC": "48f6eeb6ec00", "ADMIN_CHAT_ID": None}, "без власника"),
-            ({"PLUG_MAC": "dcda0cdfce18", "ADMIN_CHAT_ID": 777}, "той самий пристрій"),
+            (None, [777], "без PLUG_MAC"),
+            ("48f6eeb6ec00", [], "немає кому надсилати"),
+            ("dcda0cdfce18", [777], "той самий пристрій"),
         ]
-        for settings, name in cases:
+        for plug_mac, chat_ids, name in cases:
             with self.subTest(name), \
-                    mock.patch.multiple(app.config, TARGET_MAC="dcda0cdfce18", **settings), \
+                    mock.patch.multiple(app.config, TARGET_MAC="dcda0cdfce18", PLUG_MAC=plug_mac), \
                     mock.patch.object(app.db, "get_setting", return_value=None):
-                self.assertIsNone(await app.create_reserve_watch())
+                self.assertIsNone(await app.create_reserve_watch(chat_ids))
+
+    async def test_reserve_watch_for_special_users(self):
+        with mock.patch.multiple(app.config, PLUG_MAC="48f6eeb6ec00", TARGET_MAC="dcda0cdfce18",
+                                 ADMIN_CHAT_ID=None), \
+                mock.patch.object(app.db, "get_setting", return_value=None):
+            watch = await app.create_reserve_watch([555, 666])
+        self.assertEqual(watch.chat_ids, [555, 666])
+        self.assertFalse(watch.tracker.on)
 
     async def test_broken_reserve_state_starts_fresh(self):
         with mock.patch.multiple(app.config, PLUG_MAC="48f6eeb6ec00", TARGET_MAC="dcda0cdfce18",
                                  ADMIN_CHAT_ID=777), \
                 mock.patch.object(app.db, "get_setting", side_effect=RuntimeError("db down")):
-            watch = await app.create_reserve_watch()
+            watch = await app.create_reserve_watch([777])
         self.assertFalse(watch.tracker.on)
 
     def test_build_application_registers_handlers(self):

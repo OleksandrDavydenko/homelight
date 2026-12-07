@@ -180,6 +180,23 @@ class ParsePlugTest(unittest.TestCase):
         r = self.checker().parse_reading({"devices_status": {MAC: device(), PLUG: offline}}, NOW)
         self.assertIs(r.plug.online, False)
 
+    def test_routine_log_lines_only_on_change(self):
+        # Перевірки йдуть часто: однаковий стан не пишеться в лог на кожному читанні
+        checker = self.checker()
+        with self.assertLogs("light_checker", "INFO") as logs:
+            checker.parse_reading({"devices_status": {MAC: device(230.1), PLUG: device(229.0)}}, NOW)
+            checker.parse_reading({"devices_status": {MAC: device(229.4), PLUG: device(228.7)}}, NOW)
+            checker.parse_reading({"devices_status": {MAC: device(12.0), PLUG: device(228.7)}}, NOW)
+            checker.parse_reading({"devices_status": {MAC: device(_dev_info={"online": False}),
+                                                      PLUG: device(_dev_info={"online": False})}}, NOW)
+            checker.parse_reading({"devices_status": {MAC: device(_dev_info={"online": False}),
+                                                      PLUG: device(_dev_info={"online": False})}}, NOW)
+        voltage_lines = [m for m in logs.output if "Напруга" in m]
+        self.assertEqual(len(voltage_lines), 2)  # 230.1 (світло є) і 12.0 (світла немає)
+        self.assertIn("НЕМАЄ", voltage_lines[1])
+        self.assertEqual(sum("пристрій офлайн" in m for m in logs.output), 1)
+        self.assertEqual(sum("Розетка після перемикача" in m for m in logs.output), 2)
+
     def test_city_offline_plug_online(self):
         r = self.checker().parse_reading(
             {"devices_status": {MAC: device(_dev_info={"online": False}), PLUG: device(229)}}, NOW)
@@ -351,6 +368,18 @@ class RouterCheckTest(unittest.TestCase):
         # Працює як без ROUTER_HOST: офлайн-пристрій означає «світла немає» (з 3-хвилинним очікуванням)
         self.assertIs(r.has_light, False)
         self.assertIsNone(r.internet)
+
+    def test_router_log_only_on_change(self):
+        checker = self.offline_checker()
+        offline = light_checker.Reading(has_light=False, fetched_at=0, online=False)
+        with mock.patch.object(light_checker, "probe_router", return_value=light_checker.ROUTER_OPEN), \
+                self.assertLogs("light_checker", level="INFO") as logs:
+            for _ in range(3):  # відключення триває, перевірки щоп'ятнадцять секунд
+                checker._check_router(offline)
+            checker.parse_reading(payload({MAC: device()})["data"], 0)  # світло повернулося
+            checker._check_router(offline)  # нове відключення — знову в лог
+        router_lines = [m for m in logs.output if "роутер відповідає" in m]
+        self.assertEqual(len(router_lines), 2, logs.output)
 
     def test_router_not_probed_when_shelly_online(self):
         checker = make_checker(FakeResponse(200, payload({MAC: device()})), router_host="home.example")[0]
@@ -544,7 +573,7 @@ class FormattingTest(unittest.TestCase):
 
     def test_status_unknown(self):
         r = Reading(has_light=None, fetched_at=NOW, error="boom")
-        text = format_status_message(r, StateTracker(False, NOW - 600), NOW)
+        text = format_status_message(r, StateTracker(False, NOW - 600), NOW, detailed=True)
         self.assertIn("Не вдалося отримати дані від датчика світла", text)
         self.assertIn("Останній відомий стан: світла немає", text)
         self.assertNotIn("boom", text)
@@ -552,7 +581,7 @@ class FormattingTest(unittest.TestCase):
 
     def test_status_offline_with_internet(self):
         r = Reading(has_light=False, fetched_at=NOW, online=False, internet=True)
-        text = format_status_message(r, StateTracker(False, NOW - 600), NOW)
+        text = format_status_message(r, StateTracker(False, NOW - 600), NOW, detailed=True)
         self.assertTrue(text.startswith("❌ СВІТЛА НЕМАЄ\n"))
         self.assertNotIn("ймовірно", text)
         self.assertIn("інтернет у будинку працює", text)
@@ -561,34 +590,88 @@ class FormattingTest(unittest.TestCase):
     def test_status_no_internet_at_home(self):
         r = Reading(has_light=None, fetched_at=NOW, online=False, internet=False,
                     error="Немає інтернету в будинку")
-        text = format_status_message(r, StateTracker(True, NOW - 600), NOW)
+        text = format_status_message(r, StateTracker(True, NOW - 600), NOW, detailed=True)
         self.assertIn("У будинку зараз немає інтернету", text)
         self.assertIn("Останній відомий стан: світло є", text)
 
     def test_status_offline(self):
         r = Reading(has_light=False, fetched_at=NOW, online=False)
-        text = format_status_message(r, StateTracker(False, NOW - 600, offline=True), NOW)
+        text = format_status_message(r, StateTracker(False, NOW - 600, offline=True), NOW,
+                                     detailed=True)
         self.assertIn("СВІТЛА НЕМАЄ (ймовірно)", text)
         self.assertIn("Пристрій не на зв'язку", text)
         self.assertIn("Не на зв'язку: 10 хв 0 сек", text)
+
+    # Звичайним користувачам — лише світло, напруга й тривалість, без внутрішньої будови
+
+    SIMPLE_FORBIDDEN = ("інтернет", "пристрій", "датчик", "роутер", "зв'язку")
+
+    def assert_simple(self, text):
+        for word in self.SIMPLE_FORBIDDEN:
+            self.assertNotIn(word, text.lower())
+
+    def test_simple_status_unknown(self):
+        for r in (Reading(has_light=None, fetched_at=NOW, error="boom"),
+                  Reading(has_light=None, fetched_at=NOW, online=False, internet=False)):
+            text = format_status_message(r, StateTracker(True, NOW - 600), NOW)
+            self.assertTrue(text.startswith("⚠️ Зараз не вдається перевірити світло. Спробуйте пізніше."))
+            self.assertIn("Останній відомий стан: світло є", text)
+            self.assert_simple(text)
+
+    def test_simple_status_offline(self):
+        with_internet = Reading(has_light=False, fetched_at=NOW, online=False, internet=True)
+        text = format_status_message(with_internet, StateTracker(False, NOW - 600), NOW)
+        self.assertTrue(text.startswith("❌ СВІТЛА НЕМАЄ\n"))
+        self.assertIn("⏱️ Час відключення: 10 хв 0 сек", text)
+        self.assert_simple(text)
+
+        unknown_cause = Reading(has_light=False, fetched_at=NOW, online=False)
+        text = format_status_message(unknown_cause, StateTracker(False, NOW - 600, offline=True), NOW)
+        self.assertTrue(text.startswith("❌ СВІТЛА НЕМАЄ (ймовірно)\n"))
+        self.assertIn("⏱️ Час відключення: 10 хв 0 сек", text)
+        self.assert_simple(text)
+
+    def test_simple_status_with_light_and_low_voltage(self):
+        light = Reading(has_light=True, fetched_at=NOW, voltage=230.0, frequency=50.0, online=True,
+                        device_time=NOW - 3600)
+        text = format_status_message(light, StateTracker(True, NOW - 600), NOW)
+        self.assertIn("🔌 Напруга: 230.0 В", text)
+        self.assertIn("🕒 Перевірено: ", text)
+        self.assertIn("(щойно)", text)  # час перевірки, а не останнього оновлення пристрою
+        self.assert_simple(text)
+        low = Reading(has_light=False, fetched_at=NOW, voltage=12.0, online=True)
+        text = format_status_message(low, StateTracker(False, NOW - 600), NOW)
+        self.assertIn("🔌 Напруга: 12.0 В", text)
+        self.assert_simple(text)
 
     def test_alerts(self):
         self.assertEqual(format_alert(StateChange(LOST, False, NOW, NOW, 100)), "🔴 СВІТЛО ПРОПАЛО!")
         self.assertEqual(format_alert(StateChange(RESTORED, True, NOW, NOW, 3700)),
                          "🟢 СВІТЛО ПОВЕРНУЛОСЬ!\n\n⏱️ Час відключення: 1 год 1 хв")
         self.assertEqual(format_alert(StateChange(RESTORED, True, NOW, NOW)), "🟢 СВІТЛО ПОВЕРНУЛОСЬ!")
-        self.assertEqual(format_alert(StateChange(INTERNET, True, 0, NOW, 600)),
+        self.assertEqual(format_alert(StateChange(INTERNET, True, 0, NOW, 600), detailed=True),
                          "ℹ️ Світло не зникало — у будинку пропадав інтернет (10 хв 0 сек).\n"
                          "Попереднє сповіщення про відключення було помилковим.")
+        # Звичайним користувачам — без згадки про інтернет
+        self.assertEqual(format_alert(StateChange(INTERNET, True, 0, NOW, 600)),
+                         "ℹ️ Світло не зникало.\n"
+                         "Попереднє сповіщення про відключення було помилковим.")
+        for kind in (LOST, RESTORED):
+            change = StateChange(kind, kind == RESTORED, NOW, NOW, 100)
+            self.assertEqual(format_alert(change), format_alert(change, detailed=True))
 
     def test_restored_alert_mentions_late_internet(self):
         tz = ZoneInfo(light_checker.TIMEZONE)
         returned = int(datetime(2026, 11, 6, 14, 5, tzinfo=tz).timestamp())
         late = StateChange(RESTORED, True, returned, returned + 1800, 3600, returned_at=returned)
         self.assertIn("💡 Світло з'явилося сьогодні о 14:05, інтернет у будинку — пізніше.",
-                      format_alert(late))
+                      format_alert(late, detailed=True))
+        simple = format_alert(late)
+        self.assertIn("💡 Світло з'явилося сьогодні о 14:05.", simple)
+        self.assertNotIn("інтернет", simple)
         soon = StateChange(RESTORED, True, returned, returned + 120, 3600, returned_at=returned)
         self.assertNotIn("💡", format_alert(soon))
+        self.assertNotIn("💡", format_alert(soon, detailed=True))
 
 
 if __name__ == "__main__":
