@@ -59,10 +59,33 @@ class HandlersTest(unittest.IsolatedAsyncioTestCase):
     async def test_unsubscribe_survives_command_menu_failure(self):
         update, context = make_update(), make_context()
         context.bot.set_my_commands.side_effect = NetworkError("timeout")
-        with mock.patch.object(app.db, "set_subscription") as set_sub:
+        with mock.patch.object(app.db, "unsubscribe_all") as unsubscribe_all:
             await app.unsubscribe(update, context)
-        set_sub.assert_called_once_with(7, "Олена", False)
+        unsubscribe_all.assert_called_once_with(7)
         self.assertEqual(first_button(update.effective_message.reply_text), app.BTN_SUBSCRIBE)
+
+    async def test_unsubscribe_turns_off_everything(self):
+        for handler, text in ((app.unsubscribe, None), (app.unsubscribe, app.BTN_UNSUBSCRIBE)):
+            update, context = make_update(text=text), make_context()
+            with mock.patch.object(app.db, "unsubscribe_all") as unsubscribe_all, \
+                    mock.patch.object(app.db, "set_subscription") as set_sub:
+                await handler(update, context)
+            unsubscribe_all.assert_called_once_with(7)  # і світло, і графік
+            set_sub.assert_not_called()
+            self.assertEqual(reply_texts(update),
+                             ["❌ Ви відписалися від усіх сповіщень: про світло й графік відключень."])
+
+        update = make_update()
+        with mock.patch.object(app.db, "unsubscribe_all"), \
+                mock.patch.object(app.config, "SCHEDULE_GROUP", None):
+            await app.unsubscribe(update, make_context())
+        self.assertEqual(reply_texts(update), ["❌ Ви відписалися від сповіщень про світло."])
+
+    async def test_subscribe_points_to_schedule_section(self):
+        update = make_update()
+        with mock.patch.object(app.db, "set_subscription"):
+            await app.subscribe(update, make_context())
+        self.assertIn(f"у розділі «{app.BTN_SCHEDULE}»", reply_texts(update)[0])
 
     async def test_check_uses_cache_and_does_not_touch_state(self):
         checker = mock.Mock()

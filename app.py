@@ -135,9 +135,16 @@ async def _change_subscription(update: Update, context: ContextTypes.DEFAULT_TYP
     user, message = update.effective_user, update.effective_message
     if user is None or message is None:
         return
-    await asyncio.to_thread(db.set_subscription, user.id, user.first_name or "", subscribe)
-    text = ("✅ Ви підписалися на сповіщення про те, що світло зникло чи з'явилося." if subscribe
-            else "❌ Ви відписалися від сповіщень про світло.")
+    if subscribe:
+        await asyncio.to_thread(db.set_subscription, user.id, user.first_name or "", True)
+        text = "✅ Ви підписалися на сповіщення про те, що світло зникло чи з'явилося."
+        if config.SCHEDULE_GROUP:
+            text += f"\n\nГрафік відключень і нагадування — у розділі «{BTN_SCHEDULE}»."
+    else:
+        # «Відписатись» вимикає все: і світло, і підписки на графік
+        await asyncio.to_thread(db.unsubscribe_all, user.id)
+        text = ("❌ Ви відписалися від усіх сповіщень: про світло й графік відключень."
+                if config.SCHEDULE_GROUP else "❌ Ви відписалися від сповіщень про світло.")
     await message.reply_text(text, reply_markup=build_keyboard(subscribe))
     await update_chat_commands(context.bot, user.id, subscribe)
 
@@ -182,7 +189,7 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         "/start - Почати роботу з ботом\n"
         "/check - Перевірити наявність світла\n"
         "/subscribe - Підписатись на сповіщення\n"
-        "/unsubscribe - Відписатись від сповіщень\n"
+        "/unsubscribe - Відписатись від усіх сповіщень\n"
         + ("/schedule - Графік відключень і нагадування\n" if config.SCHEDULE_GROUP else "")
         + "/help - Показати це повідомлення\n\n"
         f"Ви також можете натиснути кнопку '{BTN_CHECK}' у клавіатурі.",
