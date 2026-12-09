@@ -229,6 +229,119 @@ class FormatTest(unittest.TestCase):
         self.assertTrue(s.format_reminder(day, at(DAY1, 9, 30)).endswith("🔴 10:00–16:00"))
 
 
+def day_values(off=(), maybe=()) -> tuple:
+    """24 значення доби з інтервалів у півгодинах: off=[(12, 21)] — 06:00–10:30 без світла."""
+    halves = ["on"] * 48
+    for kind, spans in (("off", off), ("maybe", maybe)):
+        for start, end in spans:
+            halves[start:end] = [kind] * (end - start)
+    names = {("off", "off"): "no", ("on", "on"): "yes", ("off", "on"): "first",
+             ("on", "off"): "second", ("maybe", "maybe"): "maybe",
+             ("maybe", "on"): "mfirst", ("on", "maybe"): "msecond"}
+    return tuple(names[(halves[2 * h], halves[2 * h + 1])] for h in range(24))
+
+
+class ChangesTest(unittest.TestCase):
+    def test_owner_example(self):
+        old = day_values(off=[(12, 21), (32, 42), (46, 48)])  # 06:00–10:30, 16:00–21:00, 23:00–24:00
+        new = day_values(off=[(12, 21), (28, 42)])            # 06:00–10:30, 14:00–21:00
+        self.assertEqual(s.format_day_changes(old, new, "Сьогодні, ср 9 грудня"),
+                         "Сьогодні, ср 9 грудня\n"
+                         "🔴 06:00–10:30\n"
+                         "🔴 14:00–21:00 (довше на 2 год, було 16:00–21:00)\n"
+                         "✅ Скасовано: 23:00–24:00\n"
+                         "Без світла: 11 год 30 хв (на 1 год більше)\n"
+                         "00 🟩🟩🟩🟩🟩🟩🟥🟥🟥🟥🟧🟩\n"
+                         "12 🟩🟩🟥🟥🟥🟥🟥🟥🟥🟩🟩🟩")
+
+    def test_new_shifted_and_shorter(self):
+        text = s.format_day_changes(day_values(off=[(12, 20), (28, 36)]),
+                                    day_values(off=[(16, 20), (30, 38), (40, 44)]))
+        lines = text.split("\n")
+        self.assertEqual(lines[:4], [
+            "🔴 08:00–10:00 (коротше на 2 год, було 06:00–10:00)",
+            "🔴 15:00–19:00 (зсунуто, було 14:00–18:00)",
+            "🔴 20:00–22:00 (нове)",
+            "Без світла: 8 год",  # загальний час не змінився — без уточнення
+        ])
+
+    def test_split_and_merge(self):
+        split = s.format_day_changes(day_values(off=[(28, 42)]), day_values(off=[(28, 32), (36, 42)]))
+        self.assertTrue(split.startswith(
+            "🔴 14:00–16:00 · 18:00–21:00 (коротше на 2 год, було 14:00–21:00)\n"
+            "Без світла: 5 год (на 2 год менше)\n"))
+        merged = s.format_day_changes(day_values(off=[(28, 32), (36, 42)]), day_values(off=[(28, 42)]))
+        self.assertTrue(merged.startswith(
+            "🔴 14:00–21:00 (довше на 2 год, було 14:00–16:00 · 18:00–21:00)\n"))
+
+    def test_touching_intervals_are_separate(self):
+        text = s.format_day_changes(day_values(off=[(32, 36)]), day_values(off=[(36, 40)]))
+        self.assertTrue(text.startswith("✅ Скасовано: 16:00–18:00\n🔴 18:00–20:00 (нове)\n"))
+
+    def test_all_cancelled(self):
+        text = s.format_day_changes(day_values(off=[(12, 20), (28, 42)]), day_values())
+        self.assertEqual(text, "✅ Скасовано: 06:00–10:00\n✅ Скасовано: 14:00–21:00\n"
+                               "✅ Відключень не заплановано")
+
+    def test_maybe_changes(self):
+        text = s.format_day_changes(day_values(off=[(12, 20)], maybe=[(28, 32)]),
+                                    day_values(off=[(12, 20)], maybe=[(36, 40)]))
+        self.assertEqual(text.split("\n")[:4], [
+            "🔴 06:00–10:00",
+            "✅ Скасовано можливе: 14:00–16:00",
+            "🟡 можливо 18:00–20:00 (нове)",
+            "Без світла: 4 год",
+        ])
+
+    def test_half_hour_shorter(self):
+        text = s.format_day_changes(day_values(off=[(12, 21)]), day_values(off=[(12, 20)]))
+        self.assertTrue(text.startswith("🔴 06:00–10:00 (коротше на 30 хв, було 06:00–10:30)\n"
+                                        "Без світла: 4 год (на 30 хв менше)\n"))
+
+    def test_no_signs(self):
+        text = s.format_day_changes(day_values(off=[(12, 21), (32, 42)]),
+                                    day_values(off=[(10, 21), (34, 40)]))
+        self.assertNotIn("+", text)
+        self.assertNotIn("−", text)
+        self.assertNotIn("-", text)
+
+    def test_saved_values(self):
+        values = day_values(off=[(12, 21)])
+        self.assertEqual(s.saved_values({"2026-12-07": ",".join(values)}, D1), values)
+        self.assertIsNone(s.saved_values({}, D1))
+        self.assertIsNone(s.saved_values(None, D1))
+        self.assertIsNone(s.saved_values({"2026-12-07": ",".join(values[:23])}, D1))
+        self.assertIsNone(s.saved_values({"2026-12-07": 5}, D1))
+
+    def test_update_with_previous(self):
+        schedule = parsed()
+        _, previous = s.diff_days({}, parsed(days={DAY1: TODAY, DAY2: ALL_YES}), D1)
+        changed = s.format_update([(D2, s.CHANGED)], schedule, at(DAY1, 20), TZ, previous=previous)
+        self.assertTrue(changed.startswith("🔄 Змінено графік на завтра, вт 8 грудня\n\n"
+                                           "🔴 00:00–01:00 (нове)\n🔴 06:00–11:00 (нове)\n"
+                                           "🔴 16:00–22:00 (нове)\nБез світла: 12 год (на 12 год більше)\n"))
+        both = s.format_update([(D1, s.NEW), (D2, s.CHANGED)], schedule, at(DAY1, 8), TZ,
+                               previous=previous)
+        self.assertIn("Сьогодні, пн 7 грудня — новий\n🔴 00:00–02:00 · 10:00–16:00 · 19:00–24:00\n", both)
+        self.assertIn("Завтра, вт 8 грудня — змінено\n🔴 00:00–01:00 (нове)\n", both)
+
+    def test_update_without_usable_previous_is_unchanged(self):
+        schedule = parsed()
+        plain = s.format_update([(D2, s.CHANGED)], schedule, at(DAY1, 20), TZ)
+        broken = s.format_update([(D2, s.CHANGED)], schedule, at(DAY1, 20), TZ,
+                                 previous={D2.isoformat(): "no,yes"})
+        self.assertEqual(plain, broken)
+        self.assertIn("🔴 00:00–01:00 · 06:00–11:00 · 16:00–22:00\n", plain)
+        self.assertNotIn("було", plain)
+
+    def test_new_day_never_shows_changes(self):
+        schedule = parsed()
+        _, previous = s.diff_days({}, parsed(days={DAY1: TODAY, DAY2: ALL_YES}), D1)
+        new = s.format_update([(D2, s.NEW)], schedule, at(DAY1, 20), TZ, previous=previous)
+        self.assertNotIn("(нове)", new)
+        self.assertIn("🔴 00:00–01:00 · 06:00–11:00 · 16:00–22:00\n", new)
+
+
 class DiffTest(unittest.TestCase):
     def test_new_changed_and_same(self):
         schedule = parsed()

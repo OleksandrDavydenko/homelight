@@ -556,7 +556,8 @@ class ScheduleWatch:
             _, self._state = outage_schedule.diff_days({}, self.schedule, today)
             await self._save(SCHEDULE_STATE_KEY, self._state)
             return
-        changes, state = outage_schedule.diff_days(self._state, self.schedule, today)
+        previous = self._state
+        changes, state = outage_schedule.diff_days(previous, self.schedule, today)
         if state != self._state:
             self._state = state
             await self._save(SCHEDULE_STATE_KEY, state)  # до розсилки: після збою — без повторів
@@ -564,7 +565,8 @@ class ScheduleWatch:
             logger.info("Графік відключень змінився: %s",
                         ", ".join(f"{day.isoformat()} ({kind})" for day, kind in changes))
             await notify_schedule(bot, db.SCHEDULE_UPDATES,
-                                  outage_schedule.format_update(changes, self.schedule, now))
+                                  outage_schedule.format_update(changes, self.schedule, now,
+                                                                previous=previous))
 
     async def _check_reminders(self, bot: Bot, now: float) -> None:
         items = outage_schedule.outages(self.schedule)
