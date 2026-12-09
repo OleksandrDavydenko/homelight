@@ -222,6 +222,20 @@ def _clock(moment: datetime, day: date) -> str:
     return moment.strftime("%d.%m %H:%M")
 
 
+def _interval(span: Span) -> str:
+    return f"{_hhmm(span.start)}–{_hhmm(span.end)}"
+
+
+def _total(spans) -> int:
+    return sum(s.end - s.start for s in spans)
+
+
+def _scale(values) -> list[str]:
+    """Шкала по годинах: два рядки по 12 годин."""
+    icons = [_HOUR_ICON.get(value, _MAYBE_ICON) for value in values]
+    return ["00 " + "".join(icons[:12]), "12 " + "".join(icons[12:])]
+
+
 def format_day(values, title: str | None = None) -> str:
     """Блок однієї доби: інтервали, скільки без світла і шкала по годинах."""
     spans = day_spans(values)
@@ -232,14 +246,92 @@ def format_day(values, title: str | None = None) -> str:
     off = [s for s in spans if s.kind == OFF]
     maybe = [s for s in spans if s.kind == MAYBE]
     if off:
-        lines.append("🔴 " + " · ".join(f"{_hhmm(s.start)}–{_hhmm(s.end)}" for s in off))
+        lines.append("🔴 " + " · ".join(_interval(s) for s in off))
     if maybe:
-        lines.append("🟡 можливо: " + " · ".join(f"{_hhmm(s.start)}–{_hhmm(s.end)}" for s in maybe))
+        lines.append("🟡 можливо: " + " · ".join(_interval(s) for s in maybe))
     if off:
-        lines.append(f"Без світла: {_duration(sum(s.end - s.start for s in off))}")
-    icons = [_HOUR_ICON.get(value, _MAYBE_ICON) for value in values]
-    lines.append("00 " + "".join(icons[:12]))
-    lines.append("12 " + "".join(icons[12:]))
+        lines.append(f"Без світла: {_duration(_total(off))}")
+    lines.extend(_scale(values))
+    return "\n".join(lines)
+
+
+# ---------- Що саме змінилося в графіку доби ----------
+# Зміни пишемо словами, а не знаками: «+2 год» легко прочитати як «на 2 год більше світла»
+
+def _longer(delta: int) -> str:
+    """Як змінилася тривалість відключення: «довше на 2 год», «коротше на 30 хв», «зсунуто»."""
+    if delta > 0:
+        return f"довше на {_duration(delta)}"
+    if delta < 0:
+        return f"коротше на {_duration(-delta)}"
+    return "зсунуто"
+
+
+def _more(delta: int) -> str:
+    """Як змінився загальний час без світла: «на 1 год більше», «на 30 хв менше»."""
+    return f"на {_duration(abs(delta))} {'більше' if delta > 0 else 'менше'}"
+
+
+def _clusters(old: list[Span], new: list[Span]) -> list[tuple[list[Span], list[Span]]]:
+    """Групи інтервалів, що перетинаються: [(старі, нові), …] за часом.
+
+    Інтервали, що лише торкаються (16:00–18:00 і 18:00–20:00), — різні групи.
+    """
+    items = sorted([(s, False) for s in old] + [(s, True) for s in new],
+                   key=lambda item: (item[0].start, item[0].end))
+    groups: list[tuple[list[Span], list[Span]]] = []
+    end = None
+    for span, is_new in items:
+        if end is None or span.start >= end:
+            groups.append(([], []))
+            end = span.end
+        else:
+            end = max(end, span.end)
+        groups[-1][1 if is_new else 0].append(span)
+    return groups
+
+
+def _change_lines(old: list[Span], new: list[Span], prefix: str,
+                  cancelled: str) -> list[tuple[int, str]]:
+    """Рядки змін для інтервалів одного типу: [(початок, рядок), …]."""
+    lines = []
+    for before, after in _clusters(old, new):
+        start = min(s.start for s in before + after)
+        if not after:
+            lines.extend((s.start, f"{cancelled}: {_interval(s)}") for s in before)
+        elif not before:
+            lines.extend((s.start, f"{prefix}{_interval(s)} (нове)") for s in after)
+        elif before == after:
+            lines.extend((s.start, prefix + _interval(s)) for s in after)
+        else:
+            was = " · ".join(_interval(s) for s in before)
+            change = _longer(_total(after) - _total(before))
+            lines.append((start, f"{prefix}{' · '.join(_interval(s) for s in after)} "
+                                 f"({change}, було {was})"))
+    return lines
+
+
+def format_day_changes(old_values, new_values, title: str | None = None) -> str:
+    """Блок зміненої доби: що додали, подовжили, скоротили, скасували, і шкала по годинах."""
+    old_spans, new_spans = day_spans(old_values), day_spans(new_values)
+    old_off = [s for s in old_spans if s.kind == OFF]
+    new_off = [s for s in new_spans if s.kind == OFF]
+    changes = (
+        _change_lines(old_off, new_off, "🔴 ", "✅ Скасовано")
+        + _change_lines([s for s in old_spans if s.kind == MAYBE],
+                        [s for s in new_spans if s.kind == MAYBE],
+                        "🟡 можливо ", "✅ Скасовано можливе")
+    )
+    lines = [title] if title else []
+    lines.extend(line for _, line in sorted(changes, key=lambda item: item[0]))
+    if not new_spans:
+        lines.append("✅ Відключень не заплановано")
+        return "\n".join(lines)
+    if new_off:
+        total = f"Без світла: {_duration(_total(new_off))}"
+        delta = _total(new_off) - _total(old_off)
+        lines.append(f"{total} ({_more(delta)})" if delta else total)
+    lines.extend(_scale(new_values))
     return "\n".join(lines)
 
 
@@ -315,20 +407,31 @@ def format_view(schedule: Schedule, now: float, tz=None) -> str:
 
 
 def format_update(changes: list[tuple[date, str]], schedule: Schedule, now: float,
-                  tz=None) -> str:
-    """Сповіщення про новий або змінений графік (changes — з diff_days)."""
+                  tz=None, previous: dict | None = None) -> str:
+    """Сповіщення про новий або змінений графік (changes — з diff_days).
+
+    previous — збережений стан (з diff_days) до цієї зміни: для змінених днів із ним
+    видно, що саме змінилося. Без нього змінений день показується як новий.
+    """
     tz = tz or _tz()
     today = datetime.fromtimestamp(now, tz).date()
+
+    def block(day: date, kind: str, title: str | None = None) -> str:
+        old = saved_values(previous, day) if kind == CHANGED else None
+        if old is None:
+            return format_day(schedule.days[day], title)
+        return format_day_changes(old, schedule.days[day], title)
+
     if len(changes) == 1:
         day, kind = changes[0]
         header = (f"📅 Опубліковано графік {_for_day(day, today)}" if kind == NEW
                   else f"🔄 Змінено графік {_for_day(day, today)}")
-        parts = [header, format_day(schedule.days[day])]
+        parts = [header, block(day, kind)]
     else:
         parts = ["📅 Оновлено графік відключень"]
         for day, kind in changes:
             mark = "новий" if kind == NEW else "змінено"
-            parts.append(format_day(schedule.days[day], f"{day_title(day, today)} — {mark}"))
+            parts.append(block(day, kind, f"{day_title(day, today)} — {mark}"))
     has_scale = any(day_spans(schedule.days[day]) for day, _ in changes)
     footer = ([LEGEND] if has_scale else []) + [source_line(schedule, with_group=True)]
     parts.append("\n".join(footer))
@@ -349,6 +452,15 @@ def day_signatures(schedule: Schedule, today: date) -> dict[str, str]:
     """{«2026-12-07»: «no,no,yes,…»} для сьогодні й наступних днів."""
     return {day.isoformat(): ",".join(values)
             for day, values in schedule.days.items() if day >= today}
+
+
+def saved_values(saved: dict | None, day: date) -> tuple | None:
+    """24 значення доби з підпису в збереженому стані; None — підпису немає або він зіпсований."""
+    signature = (saved or {}).get(day.isoformat())
+    if not isinstance(signature, str):
+        return None
+    values = tuple(signature.split(","))
+    return values if len(values) == 24 else None
 
 
 def _not_past(key: str, today: date) -> bool:

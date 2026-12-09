@@ -620,6 +620,8 @@ class ScheduleWatchTest(unittest.IsolatedAsyncioTestCase):
         await watch.tick(self.bot, at(DAY1, 8, 5))
         self.assertEqual([chat_id for chat_id, _ in self.bot.sent], [20])
         self.assertTrue(self.bot.sent[0][1].startswith("🔄 Змінено графік на завтра, вт 8 грудня"))
+        # Видно, що саме змінилося порівняно з попереднім графіком
+        self.assertIn("✅ Скасовано: 06:00–11:00", self.bot.sent[0][1])
 
         # Перезапуск бота: про ту саму зміну не повідомляє вдруге
         self.bot = FakeBot()
