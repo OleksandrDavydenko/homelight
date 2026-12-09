@@ -223,10 +223,20 @@ class FormatTest(unittest.TestCase):
     def test_reminder(self):
         evening = s.outages(parsed(), TZ)[2]
         self.assertEqual(s.format_reminder(evening, at(DAY1, 18, 30)),
-                         "⏰ Через 30 хв відключення світла за графіком\n🔴 19:00–01:00 (завтра)")
+                         "⏰ Через 30 хв відключення світла за графіком\n"
+                         "🔴 19:00–01:00 (6 год, закінчиться завтра)")
         self.assertTrue(s.format_reminder(evening, at(DAY1, 18, 47) + 30).startswith("⏰ Через 13 хв"))
         day = s.outages(parsed(), TZ)[1]
-        self.assertTrue(s.format_reminder(day, at(DAY1, 9, 30)).endswith("🔴 10:00–16:00"))
+        self.assertTrue(s.format_reminder(day, at(DAY1, 9, 30)).endswith("🔴 10:00–16:00 (6 год)"))
+
+    def test_reminder_duration(self):
+        def reminder(off):
+            schedule = parsed(days={DAY1: hours(*day_values(off=off))})
+            return s.format_reminder(s.outages(schedule, TZ)[0], at(DAY1, 0)).split("\n")[1]
+        self.assertEqual(reminder([(28, 42)]), "🔴 14:00–21:00 (7 год)")
+        self.assertEqual(reminder([(28, 33)]), "🔴 14:00–16:30 (2 год 30 хв)")
+        self.assertEqual(reminder([(28, 29)]), "🔴 14:00–14:30 (30 хв)")
+        self.assertEqual(reminder([(38, 48)]), "🔴 19:00–24:00 (5 год)")
 
 
 def day_values(off=(), maybe=()) -> tuple:
