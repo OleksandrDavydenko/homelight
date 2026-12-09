@@ -643,7 +643,7 @@ class ScheduleWatchTest(unittest.IsolatedAsyncioTestCase):
         await watch.tick(self.bot, at(DAY1, 9, 30))
         reminders = self.sent_to(10, 11)
         self.assertEqual(len(reminders), 2)
-        self.assertEqual(reminders[0], "⏰ Через 30 хв відключення світла за графіком\n🔴 10:00–16:00")
+        self.assertEqual(reminders[0], "⏰ Через 30 хв відключення світла за графіком\n🔴 10:00–16:00 (6 год)")
         self.assertEqual(self.sent_to(20), [])
 
         await watch.tick(self.bot, at(DAY1, 9, 31))

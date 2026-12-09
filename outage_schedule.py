@@ -439,11 +439,21 @@ def format_update(changes: list[tuple[date, str]], schedule: Schedule, now: floa
 
 
 def format_reminder(outage: Outage, now: float) -> str:
-    """«⏰ Через 30 хв відключення світла за графіком» + інтервал."""
+    """«⏰ Через 30 хв відключення світла за графіком» + інтервал і його тривалість.
+
+    «🔴 14:00–21:00 (7 год)»; через північ — «🔴 19:00–01:00 (6 год, закінчиться завтра)».
+    """
     minutes = max(1, math.ceil((outage.start.timestamp() - now) / 60))
     day = outage.start.date()
+    length = _duration(round((outage.end.timestamp() - outage.start.timestamp()) / 60))
+    end = _clock(outage.end, day)
+    tomorrow = " (завтра)"
+    if end.endswith(tomorrow):
+        end, note = end[:-len(tomorrow)], f"{length}, закінчиться завтра"
+    else:
+        note = length
     return (f"⏰ Через {minutes} хв відключення світла за графіком\n"
-            f"🔴 {outage.start.strftime('%H:%M')}–{_clock(outage.end, day)}")
+            f"🔴 {outage.start.strftime('%H:%M')}–{end} ({note})")
 
 
 # ---------- Що змінилося й про що нагадати ----------
