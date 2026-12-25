@@ -406,8 +406,12 @@ class StateTracker:
     - Невідомі читання (has_light=None) ігноруються.
     - Зміна за напругою підтверджується `confirmations` читаннями поспіль.
     - Зникнення пристрою зі зв'язку (online=False) додатково має тривати
-      щонайменше `offline_confirm_seconds`. Таке відключення позначається
-      offline=True: причина невідома (світло або інтернет у будинку).
+      щонайменше `offline_confirm_seconds`, якщо роутер не підтвердив, що
+      інтернет у будинку є.
+    - Відключення, визначене за зникненням пристрою, позначається offline=True —
+      навіть якщо роутер відповідав: провайдер може блокувати інтернет (наприклад,
+      за несплату), а роутер з інтернету все одно відповідає. Знімає позначку лише
+      онлайн-пристрій без напруги — тоді відключення справжнє.
     - Коли пристрій повертається після offline-відключення, його boot_time
       показує, чи зникало живлення: якщо пристрій не перезавантажувався від
       моменту зникнення, пропадав лише інтернет (kind=INTERNET).
@@ -421,7 +425,7 @@ class StateTracker:
             raise ValueError("confirmations must be >= 1")
         self.has_light = has_light
         self.since = since
-        self.offline = offline          # відключення визначене лише за зникненням пристрою
+        self.offline = offline          # відключення визначене лише за зникненням пристрою (не за напругою)
         self.light_since = light_since  # з якого часу було світло перед таким відключенням
         self.confirmations = confirmations
         self.offline_confirm_seconds = offline_confirm_seconds
@@ -468,16 +472,16 @@ class StateTracker:
 
         if self.has_light is None:
             self.has_light, self.since = value, now
-            self.offline = self._cause_unknown(reading)
+            self.offline = value is False and reading.online is False
             self.light_since = None
             self._reset_pending()
             return StateChange(INITIAL, value, since=now, noticed_at=now)
 
         if value == self.has_light:
             self._reset_pending()
-            if value is False and not self._cause_unknown(reading):
-                # Напруги немає на онлайн-пристрої або роутер підтвердив інтернет —
-                # відключення справжнє
+            if value is False and reading.online is True:
+                # Пристрій на зв'язку, а напруги немає — відключення справжнє.
+                # Відповідь роутера цього не доводить: див. docstring
                 self.offline = False
             return None
 
@@ -497,7 +501,7 @@ class StateTracker:
         return self._restored(reading, started, now)
 
     def _lost(self, reading: Reading, started: int, now: int) -> StateChange:
-        offline = self._cause_unknown(reading)
+        offline = reading.online is False
         change = StateChange(
             LOST, False, since=started, noticed_at=now,
             previous_duration=started - self.since if self.since is not None else None,

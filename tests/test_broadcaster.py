@@ -142,6 +142,21 @@ class RunCheckTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(texts[42].startswith("ℹ️ Світло не зникало."))
         self.assertIn("у будинку пропадав інтернет", texts[ADMIN])
 
+    async def test_provider_block_gives_correction_instead_of_restored(self):
+        # Світла не вимикали: провайдер заблокував інтернет, а роутер з інтернету відповідав
+        bot, tracker = FakeBot(), StateTracker(True, 1000)
+        gone = Reading(has_light=False, fetched_at=0, online=False, internet=True)
+        back = Reading(has_light=True, fetched_at=0, online=True, voltage=230, boot_time=500)
+        checker = PlugChecker(gone, gone, back, back)
+        with mock.patch.object(broadcaster.db, "filter_subscribed", ALL_SUBSCRIBED):
+            for _ in range(4):
+                await broadcaster.run_check(bot, checker, tracker)
+        texts = [text for _, text in bot.sent]
+        self.assertEqual(texts[0], "🔴 СВІТЛО ПРОПАЛО!")
+        self.assertEqual(len(texts), 2)
+        self.assertTrue(texts[1].startswith("ℹ️ Світло не зникало."))
+        self.assertEqual((tracker.has_light, tracker.since), (True, 1000))
+
     async def test_alert_is_sent_even_if_saving_fails(self):
         self.save.side_effect = RuntimeError("db down")
         bot, tracker = FakeBot(), StateTracker(False, 1000)
