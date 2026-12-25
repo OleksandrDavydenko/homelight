@@ -495,6 +495,8 @@ class StateTrackerTest(unittest.TestCase):
 
     def test_voltage_confirms_offline_outage(self):
         t = StateTracker(False, 5000, offline=True, light_since=100)
+        t.observe(offline_with_internet(), 5050)
+        self.assertTrue(t.offline)
         t.observe(dark(), 5100)  # пристрій на зв'язку, напруги немає — відключення справжнє
         self.assertFalse(t.offline)
         t.observe(light(boot_time=50), 6000)
@@ -511,13 +513,33 @@ class StateTrackerTest(unittest.TestCase):
         self.assertIsNone(t.observe(offline_with_internet(), 1000))
         change = t.observe(offline_with_internet(), 1020)
         self.assertEqual((change.kind, change.since, change.noticed_at), (LOST, 1000, 1020))
-        self.assertFalse(t.offline)  # причина відома — світла немає
-        self.assertIsNone(t.light_since)
+        # Відключення визначене за зникненням пристрою: на поверненні перевіримо uptime
+        self.assertTrue(t.offline)
+        self.assertEqual(t.light_since, 0)
 
-    def test_router_confirms_cause_of_ongoing_offline_outage(self):
+    def test_router_answer_does_not_rule_out_internet_outage(self):
         t = StateTracker(False, 5000, offline=True, light_since=100)
         t.observe(offline_with_internet(), 5100)
-        self.assertFalse(t.offline)
+        self.assertTrue(t.offline)
+
+    def test_router_confirmed_outage_without_reboot_is_internet(self):
+        # Провайдер заблокував інтернет (несплата), а роутер з інтернету відповідав
+        t = StateTracker(True, 100)
+        t.observe(offline_with_internet(), 5000)
+        self.assertEqual(t.observe(offline_with_internet(), 5020).kind, LOST)
+        t.observe(light(boot_time=50), 5200)
+        change = t.observe(light(boot_time=50), 5220)
+        self.assertEqual((change.kind, change.since, change.previous_duration), (INTERNET, 100, 200))
+        self.assertEqual((t.has_light, t.since, t.offline, t.light_since), (True, 100, False, None))
+
+    def test_router_confirmed_outage_with_reboot_is_power_outage(self):
+        t = StateTracker(True, 100)
+        t.observe(offline_with_internet(), 5000)
+        t.observe(offline_with_internet(), 5020)
+        t.observe(light(boot_time=5900), 6000)
+        change = t.observe(light(boot_time=5900), 6020)
+        self.assertEqual((change.kind, change.since, change.returned_at, change.previous_duration),
+                         (RESTORED, 5900, 5900, 900))
 
     def test_return_after_certain_outage_uses_boot_time(self):
         t = StateTracker(False, 5000)
@@ -527,7 +549,7 @@ class StateTrackerTest(unittest.TestCase):
                          (RESTORED, 5900, 900))
 
     def test_certain_outage_is_never_reported_as_internet(self):
-        t = StateTracker(False, 5000)  # offline=False: світла точно не було
+        t = StateTracker(False, 5000)  # offline=False: відключення підтверджене напругою
         t.observe(light(boot_time=50), 6000)
         change = t.observe(light(boot_time=50), 6020)
         self.assertEqual((change.kind, change.returned_at), (RESTORED, None))
