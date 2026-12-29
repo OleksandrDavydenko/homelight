@@ -340,8 +340,10 @@ class TestmodeCommandTest(unittest.IsolatedAsyncioTestCase):
 
 
 class FakeScheduleWatch:
-    def __init__(self, schedule):
+    def __init__(self, schedule, groups=("1.1", "2.1"), default_group="2.1"):
         self.schedule = schedule
+        self.groups = list(groups)
+        self.default_group = default_group
         self.get = mock.AsyncMock(return_value=schedule)
 
 
@@ -351,11 +353,12 @@ class ScheduleSectionTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.schedule = test_schedule.parsed()
         self.watch = FakeScheduleWatch(self.schedule)
-        self.subscriptions = (False, True)
+        self.subscriptions = (False, True, None)  # нагадування, зміни, обрана черга
         patches = [
-            mock.patch.object(app.db, "get_schedule_subscriptions",
+            mock.patch.object(app.db, "get_schedule_settings",
                               side_effect=lambda uid: self.subscriptions),
             mock.patch.object(app.db, "set_schedule_subscription"),
+            mock.patch.object(app.db, "set_schedule_group"),
             mock.patch.object(app.time, "time", return_value=test_schedule.at(test_schedule.DAY1, 9)),
             mock.patch.object(app.outage_schedule, "_tz", return_value=test_schedule.TZ),
         ]
@@ -378,9 +381,11 @@ class ScheduleSectionTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.buttons(call.kwargs["reply_markup"]), [
             ("⏰ Нагадування перед відключенням: ❌", "sch:remind"),
             ("📅 Новий і змінений графік: ✅", "sch:updates"),
+            ("🔢 Черга 2.1 · змінити", "sch:group"),
             ("🔄 Оновити", "sch:refresh"),
         ])
-        self.watch.get.assert_awaited_once_with(max_age=app.broadcaster.SCHEDULE_FETCH_INTERVAL)
+        self.watch.get.assert_awaited_once_with(max_age=app.broadcaster.SCHEDULE_FETCH_INTERVAL,
+                                                group="2.1")
 
     async def test_unavailable(self):
         self.watch = FakeScheduleWatch(None)
@@ -414,8 +419,49 @@ class ScheduleSectionTest(unittest.IsolatedAsyncioTestCase):
     async def test_refresh_fetches_fresh_data(self):
         query = await self.press("sch:refresh")
         app.db.set_schedule_subscription.assert_not_called()
-        self.watch.get.assert_awaited_once_with(max_age=app.SCHEDULE_REFRESH_SECONDS)
+        self.watch.get.assert_awaited_once_with(max_age=app.SCHEDULE_REFRESH_SECONDS, group="2.1")
         query.answer.assert_awaited_once_with(None)
+
+    async def test_chosen_queue_is_shown(self):
+        self.subscriptions = (False, False, "1.1")
+        query = await self.press("sch:refresh")
+        self.watch.get.assert_awaited_once_with(max_age=app.SCHEDULE_REFRESH_SECONDS, group="1.1")
+        self.assertIn(("🔢 Черга 1.1 · змінити", "sch:group"),
+                      self.buttons(query.edit_message_text.call_args.kwargs["reply_markup"]))
+
+    async def test_queue_picker(self):
+        self.watch.groups = [f"{a}.{b}" for a in range(1, 7) for b in (1, 2)]
+        query = await self.press("sch:group")
+        text = query.edit_message_text.call_args.args[0]
+        self.assertTrue(text.startswith("🔢 Оберіть свою чергу відключень"))
+        self.assertIn("Черга будинку — 2.1", text)
+        rows = [[b.text for b in row]
+                for row in query.edit_message_text.call_args.kwargs["reply_markup"].inline_keyboard]
+        self.assertEqual(rows, [["1.1", "1.2", "✅ 2.1", "2.2"], ["3.1", "3.2", "4.1", "4.2"],
+                                ["5.1", "5.2", "6.1", "6.2"], ["↩️ Назад"]])
+        self.watch.get.assert_not_awaited()
+
+    async def test_choose_queue(self):
+        query = await self.press("sch:set:1.1")
+        app.db.set_schedule_group.assert_called_once_with(123, "Олена", "1.1")
+        query.answer.assert_awaited_once_with("✅ Черга 1.1")
+        self.assertIn("📅 Графік відключень", query.edit_message_text.call_args.args[0])
+
+    async def test_unknown_queue_is_ignored(self):
+        query = await self.press("sch:set:9.9")
+        app.db.set_schedule_group.assert_not_called()
+        query.answer.assert_awaited_once_with("Такої черги немає")
+        query.edit_message_text.assert_not_awaited()
+
+    async def test_standard_queues_before_schedule_is_loaded(self):
+        self.watch.groups = []
+        await self.press("sch:set:6.2")
+        app.db.set_schedule_group.assert_called_once_with(123, "Олена", "6.2")
+
+    async def test_back_returns_to_schedule(self):
+        query = await self.press("sch:back")
+        app.db.set_schedule_group.assert_not_called()
+        self.assertIn("📅 Графік відключень", query.edit_message_text.call_args.args[0])
 
     async def test_unchanged_message_is_fine(self):
         self.watch.get = mock.AsyncMock(return_value=self.schedule)

@@ -1,3 +1,5 @@
+import copy
+import json
 import unittest
 from unittest import mock
 
@@ -593,8 +595,10 @@ class ScheduleWatchTest(unittest.IsolatedAsyncioTestCase):
 
     def setUp(self):
         self.settings = {}
-        self.subscribers = {broadcaster.db.SCHEDULE_REMIND: [10, 11],
-                            broadcaster.db.SCHEDULE_UPDATES: [20]}
+        # (telegram_id, обрана черга); None — черга будинку
+        self.subscribers = {broadcaster.db.SCHEDULE_REMIND: [(10, None), (11, None)],
+                            broadcaster.db.SCHEDULE_UPDATES: [(20, None)]}
+        self.owner_settings = (False, False, None)
         self.data = test_schedule.payload()
         self.fetch_error = None
         patches = [
@@ -603,6 +607,8 @@ class ScheduleWatchTest(unittest.IsolatedAsyncioTestCase):
             mock.patch.object(broadcaster.db, "set_setting", side_effect=self.settings.__setitem__),
             mock.patch.object(broadcaster.db, "get_schedule_subscribers",
                               side_effect=lambda kind: self.subscribers[kind]),
+            mock.patch.object(broadcaster.db, "get_schedule_settings",
+                              side_effect=lambda uid: self.owner_settings),
             mock.patch.object(broadcaster.config, "ADMIN_CHAT_ID", 777),
             mock.patch.object(broadcaster, "light_tz", return_value=test_schedule.TZ),
             mock.patch.object(broadcaster.outage_schedule, "_tz", return_value=test_schedule.TZ),
@@ -658,7 +664,8 @@ class ScheduleWatchTest(unittest.IsolatedAsyncioTestCase):
         await watch.tick(self.bot, at(DAY1, 9, 30))
         reminders = self.sent_to(10, 11)
         self.assertEqual(len(reminders), 2)
-        self.assertEqual(reminders[0], "⏰ Через 30 хв відключення світла за графіком\n🔴 10:00–16:00 (6 год)")
+        self.assertEqual(reminders[0], "⏰ Через 30 хв відключення світла за графіком · черга 2.1\n"
+                                       "🔴 10:00–16:00 (6 год)")
         self.assertEqual(self.sent_to(20), [])
 
         await watch.tick(self.bot, at(DAY1, 9, 31))
@@ -670,6 +677,70 @@ class ScheduleWatchTest(unittest.IsolatedAsyncioTestCase):
         await self.watch().tick(self.bot, at(DAY1, 9, 30))
         self.assertEqual([chat_id for chat_id, _ in self.bot.sent], [777])
         self.assertTrue(self.bot.sent[0][1].startswith(broadcaster.TEST_MODE_PREFIX + "⏰"))
+
+    async def test_test_mode_skips_other_queues_than_owners(self):
+        self.settings[broadcaster.TEST_MODE_KEY] = "1"
+        self.owner_settings = (True, True, "1.1")  # у черзі 1.1 відключень немає
+        await self.watch().tick(self.bot, at(DAY1, 9, 30))
+        self.assertEqual(self.bot.sent, [])
+
+    def set_group(self, group, day_ts, values):
+        self.data = copy.deepcopy(self.data)
+        self.data["fact"]["data"][str(day_ts)][f"GPV{group}"] = values
+
+    async def test_changes_go_only_to_subscribers_of_that_queue(self):
+        self.subscribers[broadcaster.db.SCHEDULE_UPDATES] = [(20, None), (21, "1.1"), (22, "2.1")]
+        watch = self.watch()
+        await watch.tick(self.bot, at(DAY1, 8))
+        self.assertEqual(self.bot.sent, [])
+
+        self.set_group("1.1", DAY2, test_schedule.TOMORROW)  # змінилася лише черга 1.1
+        await watch.tick(self.bot, at(DAY1, 8, 5))
+        self.assertEqual([chat_id for chat_id, _ in self.bot.sent], [21])
+        self.assertIn("🕒 Черга 1.1", self.bot.sent[0][1])
+
+        self.bot = FakeBot()
+        self.set_group("2.1", DAY2, test_schedule.ALL_YES)  # черга будинку: обрана й типова
+        await watch.tick(self.bot, at(DAY1, 8, 10))
+        self.assertEqual(sorted(chat_id for chat_id, _ in self.bot.sent), [20, 22])
+        self.assertIn("🕒 Черга 2.1", self.bot.sent[0][1])
+
+    async def test_queue_seen_for_the_first_time_is_remembered_silently(self):
+        self.subscribers[broadcaster.db.SCHEDULE_UPDATES] = [(23, "3.1")]
+        watch = self.watch()
+        await watch.tick(self.bot, at(DAY1, 8))
+        self.set_group("3.1", DAY2, test_schedule.TOMORROW)  # нова черга в джерелі
+        await watch.tick(self.bot, at(DAY1, 8, 5))
+        self.assertEqual(self.bot.sent, [])
+        self.set_group("3.1", DAY2, test_schedule.ALL_YES)
+        await watch.tick(self.bot, at(DAY1, 8, 10))
+        self.assertEqual([chat_id for chat_id, _ in self.bot.sent], [23])
+
+    async def test_old_single_queue_state_is_ignored(self):
+        # Стан попередньої версії (одна черга) — без хибного «🔄 Змінено» після оновлення
+        self.settings["schedule_state"] = json.dumps({"2026-12-08": ",".join(["yes"] * 24)})
+        await self.watch().tick(self.bot, at(DAY1, 8))
+        self.assertEqual(self.bot.sent, [])
+
+    async def test_reminders_per_queue(self):
+        self.subscribers[broadcaster.db.SCHEDULE_REMIND] = [(10, None), (12, "1.1"), (13, "1.1")]
+        self.set_group("1.1", DAY1, test_schedule.TODAY)
+        watch = self.watch()
+        await watch.tick(self.bot, at(DAY1, 9, 30))
+        texts = dict(self.bot.sent)
+        self.assertEqual(sorted(texts), [10, 12, 13])
+        self.assertIn("· черга 2.1", texts[10])
+        self.assertIn("· черга 1.1", texts[12])
+        await self.watch().tick(self.bot, at(DAY1, 9, 35))  # перезапуск — без повторів
+        self.assertEqual(len(self.bot.sent), 3)
+
+    async def test_schedule_for_other_queue(self):
+        watch = self.watch()
+        await watch.get()
+        self.assertEqual(watch.groups, ["1.1", "2.1"])
+        self.assertEqual(watch.schedule_for("1.1").group, "1.1")
+        self.assertIs(watch.schedule_for(), watch.schedule)
+        self.assertIsNone(watch.schedule_for("9.9"))
 
     async def test_source_problem_alerts_owner_once_and_recovery(self):
         self.fetch_error = broadcaster.outage_schedule.ScheduleError("HTTP 503")

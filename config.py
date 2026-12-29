@@ -78,8 +78,8 @@ def normalize_group(value: str | None) -> str | None:
     return group or None
 
 
-# Черга будинку; порожньо — розділ вимкнено
-SCHEDULE_GROUP = normalize_group(os.getenv("SCHEDULE_GROUP", "2.1"))
+# Черга будинку — для тих, хто не обрав у боті іншу; порожньо — розділ вимкнено
+SCHEDULE_GROUP = normalize_group(os.getenv("SCHEDULE_GROUP", "6.1"))
 # За скільки хвилин до відключення нагадувати
 SCHEDULE_REMIND_MINUTES = int(os.getenv("SCHEDULE_REMIND_MINUTES", "30"))
 
