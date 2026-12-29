@@ -77,13 +77,13 @@ class DbTest(unittest.TestCase):
         self.assertFalse(db.get_user_subscription(12345))
 
     def test_schedule_subscriptions(self):
-        self.assertEqual(db.get_schedule_subscriptions(1), (False, False))  # немає в БД
+        self.assertEqual(db.get_schedule_settings(1), (False, False, None))  # немає в БД
         db.set_schedule_subscription(1, "A", db.SCHEDULE_REMIND, True)
         db.set_schedule_subscription(2, "B", db.SCHEDULE_UPDATES, True)
         db.set_subscription(2, "B", True)
-        self.assertEqual(db.get_schedule_subscriptions(1), (True, False))
-        self.assertEqual(db.get_schedule_subscribers(db.SCHEDULE_REMIND), [1])
-        self.assertEqual(db.get_schedule_subscribers(db.SCHEDULE_UPDATES), [2])
+        self.assertEqual(db.get_schedule_settings(1), (True, False, None))
+        self.assertEqual(db.get_schedule_subscribers(db.SCHEDULE_REMIND), [(1, None)])
+        self.assertEqual(db.get_schedule_subscribers(db.SCHEDULE_UPDATES), [(2, None)])
         self.assertFalse(db.get_user_subscription(1))  # на світло не підписує
         db.set_schedule_subscription(1, "A", db.SCHEDULE_REMIND, False)
         self.assertEqual(db.get_schedule_subscribers(db.SCHEDULE_REMIND), [])
@@ -94,9 +94,19 @@ class DbTest(unittest.TestCase):
         db.set_subscription(1, "A", True)
         db.set_schedule_subscription(1, "A", db.SCHEDULE_REMIND, True)
         db.set_schedule_subscription(1, "A", db.SCHEDULE_UPDATES, True)
+        db.set_schedule_group(1, "A", "5.2")
         db.unsubscribe_all(1)
         self.assertFalse(db.get_user_subscription(1))
-        self.assertEqual(db.get_schedule_subscriptions(1), (False, False))
+        self.assertEqual(db.get_schedule_settings(1), (False, False, "5.2"))  # черга лишається
+
+    def test_schedule_group(self):
+        db.set_schedule_group(3, "C", "4.2")  # новий користувач
+        self.assertEqual(db.get_schedule_settings(3), (False, False, "4.2"))
+        self.assertFalse(db.get_user_subscription(3))
+        db.set_schedule_subscription(3, "C", db.SCHEDULE_UPDATES, True)
+        db.set_schedule_subscription(4, "D", db.SCHEDULE_UPDATES, True)
+        db.set_schedule_group(3, "C", "6.1")
+        self.assertEqual(db.get_schedule_subscribers(db.SCHEDULE_UPDATES), [(3, "6.1"), (4, None)])
 
     def test_init_db_adds_schedule_columns_to_old_table(self):
         with contextlib.closing(self._connect()) as conn, conn, conn.cursor() as cur:
@@ -106,7 +116,7 @@ class DbTest(unittest.TestCase):
             cur.execute("INSERT INTO usersLightBot (telegram_id, first_name, subscribed) "
                         "VALUES (5, 'Old', TRUE);")
         db.init_db()
-        self.assertEqual(db.get_schedule_subscriptions(5), (False, False))
+        self.assertEqual(db.get_schedule_settings(5), (False, False, None))
         self.assertTrue(db.get_user_subscription(5))
 
     def test_light_state_roundtrip(self):

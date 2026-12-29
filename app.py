@@ -190,7 +190,7 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         "/check - Перевірити наявність світла\n"
         "/subscribe - Підписатись на сповіщення\n"
         "/unsubscribe - Відписатись від усіх сповіщень\n"
-        + ("/schedule - Графік відключень і нагадування\n" if config.SCHEDULE_GROUP else "")
+        + ("/schedule - Графік відключень, нагадування і вибір черги\n" if config.SCHEDULE_GROUP else "")
         + "/help - Показати це повідомлення\n\n"
         f"Ви також можете натиснути кнопку '{BTN_CHECK}' у клавіатурі.",
         reply_markup=await keyboard_for(user.id),
@@ -206,8 +206,9 @@ async def info(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         f"- Натисніть '{BTN_CHECK}' для миттєвої перевірки.\n"
         f"- Натисніть '{BTN_SUBSCRIBE}', щоб отримувати повідомлення, коли світло зникає "
         f"або з'являється, або '{BTN_UNSUBSCRIBE}', щоб вимкнути сповіщення.\n"
-        + (f"- Натисніть '{BTN_SCHEDULE}', щоб побачити графік на сьогодні й завтра та "
-           "підписатися на нагадування перед відключеннями чи на зміни графіка.\n"
+        + (f"- Натисніть '{BTN_SCHEDULE}', щоб побачити графік на сьогодні й завтра, "
+           "підписатися на нагадування перед відключеннями чи на зміни графіка "
+           "й обрати свою чергу відключень.\n"
            if config.SCHEDULE_GROUP else "")
         + "\nЯкщо потрібна допомога — напишіть /help",
         reply_markup=await keyboard_for(user.id),
@@ -535,7 +536,7 @@ def schedule_hint() -> str:
             "📅 повідомлю, коли з'явиться графік на завтра або зміниться поточний")
 
 
-def schedule_markup(remind: bool, updates: bool) -> InlineKeyboardMarkup:
+def schedule_markup(remind: bool, updates: bool, group: str) -> InlineKeyboardMarkup:
     def mark(enabled: bool) -> str:
         return "✅" if enabled else "❌"
     return InlineKeyboardMarkup([
@@ -543,20 +544,41 @@ def schedule_markup(remind: bool, updates: bool) -> InlineKeyboardMarkup:
                               callback_data="sch:remind")],
         [InlineKeyboardButton(f"📅 Новий і змінений графік: {mark(updates)}",
                               callback_data="sch:updates")],
+        [InlineKeyboardButton(f"🔢 Черга {group} · змінити", callback_data="sch:group")],
         [InlineKeyboardButton("🔄 Оновити", callback_data="sch:refresh")],
     ])
+
+
+def schedule_groups(watch: "broadcaster.ScheduleWatch") -> list[str]:
+    """Черги, які можна обрати: з графіка, а поки його немає — стандартні 1.1–6.2."""
+    return list(watch.groups) or list(broadcaster.DEFAULT_GROUPS)
+
+
+def groups_text(default_group: str) -> str:
+    return ("🔢 Оберіть свою чергу відключень\n\n"
+            f"Черга будинку — {default_group}. Свою чергу можна дізнатися на сайті ДТЕК "
+            "за адресою.\nГрафік, нагадування й повідомлення про зміни будуть для обраної черги.")
+
+
+def groups_markup(groups: list[str], current: str) -> InlineKeyboardMarkup:
+    buttons = [InlineKeyboardButton(f"✅ {group}" if group == current else group,
+                                    callback_data=f"sch:set:{group}") for group in groups]
+    rows = [buttons[i:i + 4] for i in range(0, len(buttons), 4)]
+    rows.append([InlineKeyboardButton("↩️ Назад", callback_data="sch:back")])
+    return InlineKeyboardMarkup(rows)
 
 
 async def schedule_view(watch: "broadcaster.ScheduleWatch", user_id: int,
                         max_age: float = broadcaster.SCHEDULE_FETCH_INTERVAL
                         ) -> tuple[str, InlineKeyboardMarkup]:
-    schedule = await watch.get(max_age=max_age)
-    remind, updates = await asyncio.to_thread(db.get_schedule_subscriptions, user_id)
+    remind, updates, chosen = await asyncio.to_thread(db.get_schedule_settings, user_id)
+    group = chosen or watch.default_group
+    schedule = await watch.get(max_age=max_age, group=group)
     if schedule is None:
         text = SCHEDULE_UNAVAILABLE
     else:
         text = outage_schedule.format_view(schedule, time.time())
-    return f"{text}\n\n{schedule_hint()}", schedule_markup(remind, updates)
+    return f"{text}\n\n{schedule_hint()}", schedule_markup(remind, updates, group)
 
 
 async def schedule_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -582,7 +604,7 @@ SCHEDULE_POPUPS = {
 
 
 async def schedule_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Кнопки під графіком: увімкнути чи вимкнути підписку, оновити."""
+    """Кнопки під графіком: підписки, вибір черги (sch:group → sch:set:<черга>, sch:back), оновити."""
     query = update.callback_query
     if query is None:
         return
@@ -591,11 +613,24 @@ async def schedule_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         await query.answer("Графік відключень зараз недоступний")
         return
     user_id = query.from_user.id
-    action = (query.data or "").partition(":")[2]
+    action, _, argument = (query.data or "").partition(":")[2].partition(":")
     popup = None
     max_age = broadcaster.SCHEDULE_FETCH_INTERVAL
-    if action in (db.SCHEDULE_REMIND, db.SCHEDULE_UPDATES):
-        remind, updates = await asyncio.to_thread(db.get_schedule_subscriptions, user_id)
+    if action == "group":
+        _, _, chosen = await asyncio.to_thread(db.get_schedule_settings, user_id)
+        await query.answer()
+        await _edit(query, groups_text(watch.default_group),
+                    groups_markup(schedule_groups(watch), chosen or watch.default_group))
+        return
+    if action == "set":
+        if argument not in schedule_groups(watch):
+            await query.answer("Такої черги немає")
+            return
+        await asyncio.to_thread(db.set_schedule_group, user_id,
+                                query.from_user.first_name or "", argument)
+        popup = f"✅ Черга {argument}"
+    elif action in (db.SCHEDULE_REMIND, db.SCHEDULE_UPDATES):
+        remind, updates, _ = await asyncio.to_thread(db.get_schedule_settings, user_id)
         enabled = not (remind if action == db.SCHEDULE_REMIND else updates)
         await asyncio.to_thread(db.set_schedule_subscription, user_id,
                                 query.from_user.first_name or "", action, enabled)
@@ -605,6 +640,10 @@ async def schedule_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) 
 
     text, markup = await schedule_view(watch, user_id, max_age=max_age)
     await query.answer(popup)
+    await _edit(query, text, markup)
+
+
+async def _edit(query, text: str, markup: InlineKeyboardMarkup) -> None:
     try:
         await query.edit_message_text(text, reply_markup=markup)
     except BadRequest as e:

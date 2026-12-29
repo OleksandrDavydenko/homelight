@@ -384,26 +384,38 @@ SCHEDULE_TICK = 60                    # с між перевірками наг�
 SCHEDULE_FETCH_INTERVAL = 300         # с між запитами графіка (raw GitHub і так кешує ~5 хв)
 SCHEDULE_ALERT_AFTER = 3600           # с проблем із графіком, після яких повідомити власника
 SCHEDULE_SOURCE_MAX_AGE = 24 * 3600   # с: якщо джерело довше не читало сайт ДТЕК — воно зупинилося
-SCHEDULE_STATE_KEY = "schedule_state"         # {дата: підпис дня} — про що вже повідомили
-SCHEDULE_REMINDED_KEY = "schedule_reminded"   # {початок відключення: unix} — про що нагадали
+# Стан — окремо для кожної черги. Ключі v2: старий стан (однієї черги) не читається, тож
+# після оновлення перша перевірка кожної черги лише запам'ятовує графік, без розсилок
+SCHEDULE_STATE_KEY = "schedule_state_v2"         # {черга: {дата: підпис дня}} — про що вже повідомили
+SCHEDULE_REMINDED_KEY = "schedule_reminded_v2"   # {"черга|початок": unix} — про що нагадали
 SCHEDULE_REMINDED_KEEP = 2 * 86400
+# Черги ДТЕК КРЕМ — на випадок, коли графік ще не завантажено
+DEFAULT_GROUPS = tuple(f"{queue}.{sub}" for queue in range(1, 7) for sub in (1, 2))
 
 
-async def notify_schedule(bot: Bot, kind: str, text: str) -> int:
-    """Розсилає повідомлення про графік підписникам виду kind (db.SCHEDULE_*).
+async def notify_schedule(bot: Bot, kind: str, group: str, text: str, default_group: str) -> int:
+    """Розсилає повідомлення про графік черги group підписникам виду kind (db.SCHEDULE_*).
 
-    У тестовому режимі — лише власнику.
+    Черга підписника — обрана ним, а якщо не обирав — default_group (черга будинку).
+    У тестовому режимі — лише власнику і лише про його чергу.
     """
     if await asyncio.to_thread(is_test_mode):
         if not config.ADMIN_CHAT_ID:
             logger.warning("Тестовий режим, але ADMIN_CHAT_ID не задано — повідомлення про графік "
                            "нікому не надіслано")
             return 0
+        _, _, admin_group = await asyncio.to_thread(db.get_schedule_settings, config.ADMIN_CHAT_ID)
+        if (admin_group or default_group) != group:
+            return 0
         logger.info("Тестовий режим: повідомлення про графік лише власнику: %s", text.splitlines()[0])
         return int(await _send(bot, config.ADMIN_CHAT_ID, TEST_MODE_PREFIX + text))
 
-    user_ids = await asyncio.to_thread(db.get_schedule_subscribers, kind)
-    logger.info("Графік: розсилка %d підписникам (%s): %s", len(user_ids), kind, text.splitlines()[0])
+    subscribers = await asyncio.to_thread(db.get_schedule_subscribers, kind)
+    user_ids = [user_id for user_id, chosen in subscribers if (chosen or default_group) == group]
+    if not user_ids:
+        return 0
+    logger.info("Графік (черга %s): розсилка %d підписникам (%s): %s",
+                group, len(user_ids), kind, text.splitlines()[0])
     sent = 0
     for user_id in user_ids:
         if await _send(bot, user_id, text):
@@ -425,36 +437,60 @@ def _load_json(raw: str | None) -> dict | None:
 
 
 class ScheduleWatch:
-    """Графік відключень черги: отримує його, повідомляє про новий і змінений графік,
-    нагадує перед відключеннями. Останній вдалий графік — у schedule (для «📅 Графік»).
+    """Графік відключень усіх черг: отримує його, повідомляє про новий і змінений графік,
+    нагадує перед відключеннями — кожному про його чергу.
+
+    default_group — черга будинку: її бачать ті, хто не обрав іншу. Останні вдалі дані
+    джерела — у data, графік черги — schedule_for(черга).
 
     Повідомлення про зміни та нагадування не повторюються після перезапуску бота:
     що вже надіслано, зберігається в bot_settings.
     """
 
-    def __init__(self, url: str, group: str, remind_minutes: int = 30,
+    def __init__(self, url: str, default_group: str, remind_minutes: int = 30,
                  fetch=outage_schedule.fetch_schedule):
         self.url = url
-        self.group = group
+        self.default_group = default_group
         self.remind_minutes = remind_minutes
         self._fetch = fetch
-        self.schedule: outage_schedule.Schedule | None = None
+        self.data: dict | None = None
+        self.groups: list[str] = []
+        self.schedule: outage_schedule.Schedule | None = None  # черга будинку
+        self._parsed: dict[str, outage_schedule.Schedule] = {}
         self.fetched_at = 0.0  # час останньої спроби
         self._lock = asyncio.Lock()
         self._checked = None   # графік, для якого вже перевірено зміни
         self._loaded = False
-        self._state: dict | None = None
+        self._state: dict[str, dict] = {}
         self._reminded: dict[str, int] = {}
         self._problem: str | None = None
         self._problem_since: float | None = None
         self._alerted = False
         self._logged_version = None
 
-    async def get(self, max_age: float = SCHEDULE_FETCH_INTERVAL) -> "outage_schedule.Schedule | None":
-        """Графік не старший за max_age (або останній вдалий, якщо оновити не вдалося)."""
-        if self.schedule is None or time.time() - self.fetched_at >= max_age:
+    def schedule_for(self, group: str | None = None) -> "outage_schedule.Schedule | None":
+        """Графік черги з останніх вдалих даних; None — даних немає або такої черги в них немає."""
+        group = group or self.default_group
+        if self.data is None:
+            return None
+        if group not in self._parsed:
+            try:
+                self._parsed[group] = outage_schedule.parse_schedule(self.data, group)
+            except outage_schedule.ScheduleError:
+                return None
+        return self._parsed[group]
+
+    def _watched_groups(self) -> list[str]:
+        if self.default_group in self.groups:
+            return list(self.groups)
+        return [*self.groups, self.default_group]
+
+    async def get(self, max_age: float = SCHEDULE_FETCH_INTERVAL,
+                  group: str | None = None) -> "outage_schedule.Schedule | None":
+        """Графік черги не старший за max_age (або останній вдалий, якщо оновити не вдалося)."""
+        if self.data is None or time.time() - self.fetched_at >= max_age:
             await self.refresh()
-        return self.schedule
+        return self.schedule_for(group)
 
     async def refresh(self, now: float | None = None) -> bool:
         async with self._lock:
@@ -462,7 +498,8 @@ class ScheduleWatch:
             self.fetched_at = now
             try:
                 data = await asyncio.to_thread(self._fetch, self.url)
-                parsed = outage_schedule.parse_schedule(data, self.group)
+                # Черга будинку — заразом перевірка формату даних
+                parsed = outage_schedule.parse_schedule(data, self.default_group)
             except outage_schedule.ScheduleError as e:
                 self._set_problem(f"не вдалося отримати графік: {e}", now)
                 return False
@@ -471,6 +508,9 @@ class ScheduleWatch:
                 self._set_problem(f"не вдалося отримати графік: {type(e).__name__}", now)
                 return False
 
+            self.data = data
+            self.groups = outage_schedule.available_groups(data)
+            self._parsed = {self.default_group: parsed}
             self.schedule = parsed
             age = now - parsed.source_updated if parsed.source_updated else 0
             if not parsed.source_ok:
@@ -484,8 +524,8 @@ class ScheduleWatch:
                 outage_schedule.day_signatures(parsed, date.min).items())))
             if version != self._logged_version:
                 self._logged_version = version
-                logger.info("Графік відключень (черга %s): дані ДТЕК від %s, дні: %s", self.group,
-                            parsed.updated or "?",
+                logger.info("Графік відключень (черга %s): дані ДТЕК від %s, дні: %s",
+                            self.default_group, parsed.updated or "?",
                             ", ".join(day.isoformat() for day in sorted(parsed.days)) or "немає")
             return True
 
@@ -539,7 +579,8 @@ class ScheduleWatch:
         except Exception:
             logger.exception("Не вдалося прочитати стан графіка з БД — починаю з нуля")
             return
-        self._state = _load_json(state)
+        self._state = {group: days for group, days in (_load_json(state) or {}).items()
+                       if isinstance(days, dict)}
         self._reminded = {key: int(value) for key, value in (_load_json(reminded) or {}).items()
                           if isinstance(value, (int, float))}
 
@@ -551,40 +592,54 @@ class ScheduleWatch:
 
     async def _check_changes(self, bot: Bot, now: float) -> None:
         today = datetime.fromtimestamp(now, light_tz()).date()
-        if self._state is None:
-            # Перший запуск: запам'ятати графік, нічого не розсилати
-            _, self._state = outage_schedule.diff_days({}, self.schedule, today)
-            await self._save(SCHEDULE_STATE_KEY, self._state)
-            return
-        previous = self._state
-        changes, state = outage_schedule.diff_days(previous, self.schedule, today)
+        state = dict(self._state)
+        updates = []
+        for group in self._watched_groups():
+            schedule = self.schedule_for(group)
+            if schedule is None:
+                continue
+            previous = self._state.get(group)
+            changes, state[group] = outage_schedule.diff_days(previous or {}, schedule, today)
+            # Черга, якої ще немає в стані (перший запуск), — лише запам'ятати, без розсилки
+            if previous is not None and changes:
+                updates.append((group, changes, schedule, previous))
         if state != self._state:
             self._state = state
             await self._save(SCHEDULE_STATE_KEY, state)  # до розсилки: після збою — без повторів
-        if changes:
-            logger.info("Графік відключень змінився: %s",
+        for group, changes, schedule, previous in updates:
+            logger.info("Графік відключень (черга %s) змінився: %s", group,
                         ", ".join(f"{day.isoformat()} ({kind})" for day, kind in changes))
-            await notify_schedule(bot, db.SCHEDULE_UPDATES,
-                                  outage_schedule.format_update(changes, self.schedule, now,
-                                                                previous=previous))
+            await notify_schedule(bot, db.SCHEDULE_UPDATES, group,
+                                  outage_schedule.format_update(changes, schedule, now,
+                                                                previous=previous),
+                                  self.default_group)
 
     async def _check_reminders(self, bot: Bot, now: float) -> None:
-        items = outage_schedule.outages(self.schedule)
-        due = outage_schedule.due_reminders(items, now, self.remind_minutes, self._reminded)
         reminded = {key: start for key, start in self._reminded.items()
                     if start >= now - SCHEDULE_REMINDED_KEEP}
-        for item in due:
-            reminded[item.key] = int(item.start.timestamp())
+        due = []
+        for group in self._watched_groups():
+            schedule = self.schedule_for(group)
+            if schedule is None:
+                continue
+            prefix = f"{group}|"
+            done = {key[len(prefix):] for key in reminded if key.startswith(prefix)}
+            for item in outage_schedule.due_reminders(outage_schedule.outages(schedule), now,
+                                                      self.remind_minutes, done):
+                reminded[prefix + item.key] = int(item.start.timestamp())
+                due.append((group, item))
         if reminded != self._reminded:
             self._reminded = reminded
             await self._save(SCHEDULE_REMINDED_KEY, reminded)  # до розсилки: без повторів
-        for item in due:
-            logger.info("Нагадування про відключення о %s", item.key)
-            await notify_schedule(bot, db.SCHEDULE_REMIND, outage_schedule.format_reminder(item, now))
+        for group, item in due:
+            await notify_schedule(bot, db.SCHEDULE_REMIND, group,
+                                  outage_schedule.format_reminder(item, now, group),
+                                  self.default_group)
 
 
 async def schedule_loop(bot: Bot, watch: ScheduleWatch) -> None:
-    logger.info("Фонова перевірка графіка відключень запущена (черга %s)", watch.group)
+    logger.info("Фонова перевірка графіка відключень запущена (черга будинку %s)",
+                watch.default_group)
     while True:
         try:
             await watch.tick(bot)

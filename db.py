@@ -102,6 +102,8 @@ def init_db() -> None:
         for column in SCHEDULE_COLUMNS.values():
             cursor.execute(f"ALTER TABLE usersLightBot ADD COLUMN IF NOT EXISTS "
                            f"{column} BOOLEAN NOT NULL DEFAULT FALSE;")
+        # Обрана черга відключень; NULL — черга будинку (SCHEDULE_GROUP)
+        cursor.execute("ALTER TABLE usersLightBot ADD COLUMN IF NOT EXISTS schedule_group VARCHAR(8);")
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS light_state (
                 id SMALLINT PRIMARY KEY DEFAULT 1 CHECK (id = 1),
@@ -196,16 +198,31 @@ def unsubscribe_all(telegram_id: int) -> None:
     logger.info("Усі підписки %s вимкнено", telegram_id)
 
 
-def get_schedule_subscriptions(telegram_id: int) -> tuple[bool, bool]:
-    """(нагадування, новий і змінений графік); (False, False), якщо користувача немає."""
+def get_schedule_settings(telegram_id: int) -> tuple[bool, bool, str | None]:
+    """(нагадування, новий і змінений графік, обрана черга або None — черга будинку).
+
+    Якщо користувача немає — (False, False, None).
+    """
     def query(cursor):
         cursor.execute(
-            "SELECT schedule_remind, schedule_updates FROM usersLightBot WHERE telegram_id = %s;",
+            "SELECT schedule_remind, schedule_updates, schedule_group FROM usersLightBot "
+            "WHERE telegram_id = %s;",
             (telegram_id,),
         )
         row = cursor.fetchone()
-        return (bool(row[0]), bool(row[1])) if row else (False, False)
+        return (bool(row[0]), bool(row[1]), row[2] or None) if row else (False, False, None)
     return _run(query)
+
+
+def set_schedule_group(telegram_id: int, first_name: str, group: str) -> None:
+    """Додає користувача (якщо треба) і запам'ятовує обрану чергу відключень."""
+    _run(lambda cursor: cursor.execute("""
+        INSERT INTO usersLightBot (telegram_id, first_name, subscribed, schedule_group)
+        VALUES (%s, %s, FALSE, %s)
+        ON CONFLICT (telegram_id) DO UPDATE
+            SET schedule_group = EXCLUDED.schedule_group, first_name = EXCLUDED.first_name;
+    """, (telegram_id, (first_name or "")[:100], group[:8])))
+    logger.info("Черга відключень %s -> %s", telegram_id, group)
 
 
 def set_schedule_subscription(telegram_id: int, first_name: str, kind: str, enabled: bool) -> None:
@@ -220,13 +237,14 @@ def set_schedule_subscription(telegram_id: int, first_name: str, kind: str, enab
     logger.info("Підписка на графік (%s) %s -> %s", kind, telegram_id, enabled)
 
 
-def get_schedule_subscribers(kind: str) -> list[int]:
-    """telegram_id підписаних на графік певного виду."""
+def get_schedule_subscribers(kind: str) -> list[tuple[int, str | None]]:
+    """[(telegram_id, обрана черга або None)] підписаних на графік певного виду."""
     column = SCHEDULE_COLUMNS[kind]
 
     def query(cursor):
-        cursor.execute(f"SELECT telegram_id FROM usersLightBot WHERE {column} = TRUE;")
-        return [row[0] for row in cursor.fetchall()]
+        cursor.execute(f"SELECT telegram_id, schedule_group FROM usersLightBot "
+                       f"WHERE {column} = TRUE ORDER BY telegram_id;")
+        return [(row[0], row[1] or None) for row in cursor.fetchall()]
     return _run(query)
 
 

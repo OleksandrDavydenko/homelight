@@ -229,6 +229,19 @@ class FormatTest(unittest.TestCase):
         day = s.outages(parsed(), TZ)[1]
         self.assertTrue(s.format_reminder(day, at(DAY1, 9, 30)).endswith("🔴 10:00–16:00 (6 год)"))
 
+    def test_reminder_names_queue(self):
+        day = s.outages(parsed(), TZ)[1]
+        self.assertTrue(s.format_reminder(day, at(DAY1, 9, 30), "6.1").startswith(
+            "⏰ Через 30 хв відключення світла за графіком · черга 6.1\n🔴 10:00–16:00"))
+
+    def test_available_groups(self):
+        data = payload()
+        data["fact"]["data"][str(DAY2)]["GPV10.2"] = ALL_YES
+        data["fact"]["data"][str(DAY2)]["other"] = ALL_YES
+        self.assertEqual(s.available_groups(data), ["1.1", "2.1", "10.2"])
+        self.assertEqual(s.available_groups({}), [])
+        self.assertEqual(s.available_groups({"fact": {"data": {}}}), [])
+
     def test_reminder_duration(self):
         def reminder(off):
             schedule = parsed(days={DAY1: hours(*day_values(off=off))})

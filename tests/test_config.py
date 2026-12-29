@@ -69,6 +69,13 @@ class ScheduleConfigTest(unittest.TestCase):
         self.assertIsNone(config.normalize_group(""))
         self.assertIsNone(config.normalize_group(None))
 
+    def test_default_group_is_buildings_queue(self):
+        import importlib
+        with mock.patch.dict("os.environ", {}, clear=False) as env:
+            env.pop("SCHEDULE_GROUP", None)
+            self.assertEqual(importlib.reload(config).SCHEDULE_GROUP, "6.1")
+        importlib.reload(config)
+
     def validate(self, **settings):
         with mock.patch.object(config, "_REQUIRED", {"BOT_TOKEN": "x"}), \
                 mock.patch.object(config, "_INVALID_INTERNET_ALERT_IDS", []), \

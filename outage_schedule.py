@@ -111,6 +111,22 @@ def _parse_iso(value) -> int | None:
     return int(dt.timestamp())
 
 
+def _group_order(group: str) -> tuple:
+    return tuple(int(part) if part.isdigit() else 0 for part in group.split("."))
+
+
+def available_groups(data: dict) -> list[str]:
+    """Черги, що є в графіку джерела: [«1.1», «1.2», …, «6.2»]."""
+    fact = data.get("fact") if isinstance(data, dict) else None
+    days = fact.get("data") if isinstance(fact, dict) else None
+    groups = set()
+    for value in (days or {}).values():
+        if isinstance(value, dict):
+            groups.update(key[3:] for key in value
+                          if isinstance(key, str) and key.startswith("GPV") and len(key) > 3)
+    return sorted(groups, key=_group_order)
+
+
 def parse_schedule(data: dict, group: str, tz=None) -> Schedule:
     """Графік однієї черги («2.1») з відповіді джерела. Кидає ScheduleError."""
     tz = tz or _tz()
@@ -438,8 +454,8 @@ def format_update(changes: list[tuple[date, str]], schedule: Schedule, now: floa
     return "\n\n".join(parts)
 
 
-def format_reminder(outage: Outage, now: float) -> str:
-    """«⏰ Через 30 хв відключення світла за графіком» + інтервал і його тривалість.
+def format_reminder(outage: Outage, now: float, group: str | None = None) -> str:
+    """«⏰ Через 30 хв відключення світла за графіком · черга 6.1» + інтервал і його тривалість.
 
     «🔴 14:00–21:00 (7 год)»; через північ — «🔴 19:00–01:00 (6 год, закінчиться завтра)».
     """
@@ -452,7 +468,8 @@ def format_reminder(outage: Outage, now: float) -> str:
         end, note = end[:-len(tomorrow)], f"{length}, закінчиться завтра"
     else:
         note = length
-    return (f"⏰ Через {minutes} хв відключення світла за графіком\n"
+    queue = f" · черга {group}" if group else ""
+    return (f"⏰ Через {minutes} хв відключення світла за графіком{queue}\n"
             f"🔴 {outage.start.strftime('%H:%M')}–{end} ({note})")
 
 
